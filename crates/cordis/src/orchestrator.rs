@@ -758,9 +758,14 @@ impl Orchestrator {
     fn command(&mut self, command: Command) -> Option<Span> {
         match command {
             Command::Insert { id, factory, config, env, row, parent, cause } => {
-                // A child is inserted even if its parent's run ended while the request was on its
-                // way: `Spawner::insert` put a `Retire` on that run's list after sending this, so
-                // its `Remove` follows on the same queue.
+                // The caller checked that its run may still have children, but the run can end
+                // between that check and this insert. Such a child is dropped before it can
+                // activate; the `Remove` its parent's undo list sends for it finds nothing.
+                // Inserts sent during `activate` arrive before the activation's `Finished`, on the
+                // same queue, so they still find the run owning children here.
+                if parent.is_some_and(|parent| !self.owns_children(parent)) {
+                    return None;
+                }
                 let deps: Vec<Slot> = factory.deps.iter().map(|key| env.slot(*key)).collect();
                 let provides: Vec<Slot> = factory.provides.iter().map(|key| env.slot(*key)).collect();
                 let watched: Vec<Slot> = deps.iter().chain(&provides).cloned().collect();
@@ -875,6 +880,14 @@ impl Orchestrator {
             }
         }
         false
+    }
+
+    /// Whether `owner` may still instantiate children: it is the fiber's current activation, and
+    /// the fiber has not started leaving nor had that activation end.
+    fn owns_children(&self, owner: Owner) -> bool {
+        self.fibers
+            .get(owner.id)
+            .is_some_and(|fiber| fiber.owner == Some(owner.token) && fiber.owns_children.load(Ordering::Relaxed))
     }
 
     /// Ends the fiber's ownership of its children and retires them (rule O-Retire, applied by
@@ -1290,5 +1303,51 @@ mod tests {
         assert!(!retire.is_finished());
         child.dispose();
         assert!(retire.is_finished());
+    }
+
+    trait Probe: Send + Sync {}
+    crate::key!(dyn Probe = "probe");
+
+    fn insert(orchestrator: &mut Orchestrator, parent: Option<Owner>) -> FiberId {
+        let id = FiberId::next();
+        orchestrator.command(Command::Insert {
+            id,
+            factory: Arc::new(Factory::typed::<Provide<dyn Probe>>()),
+            config: Config::Typed(Arc::new(())),
+            env: Env::default(),
+            row: None,
+            parent,
+            cause: Span::none(),
+        });
+        id
+    }
+
+    /// The race from the review of #26: the caller saw its run owning children, but the run
+    /// stopped owning them before the insert arrived. The insert must not create a fiber that
+    /// could activate.
+    #[test]
+    fn an_insert_that_arrives_after_its_run_stopped_owning_children_is_dropped() {
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let mut orchestrator = Orchestrator::new(commands.downgrade(), Events::default());
+        let parent = insert(&mut orchestrator, None);
+        let run = Owner { id: parent, token: 7 };
+        orchestrator.fibers[parent].owner = Some(run.token);
+        orchestrator.fibers[parent].owns_children.store(true, Ordering::Relaxed);
+
+        let live = insert(&mut orchestrator, Some(run));
+        assert!(orchestrator.fibers.contains_key(live));
+
+        // As `leave` and `retire_children` do.
+        orchestrator.fibers[parent].owns_children.store(false, Ordering::Relaxed);
+        let late = insert(&mut orchestrator, Some(run));
+        assert!(!orchestrator.fibers.contains_key(late));
+
+        // A run that has been replaced, or a parent that has been discarded.
+        orchestrator.fibers[parent].owns_children.store(true, Ordering::Relaxed);
+        let stale = insert(&mut orchestrator, Some(Owner { id: parent, token: 6 }));
+        assert!(!orchestrator.fibers.contains_key(stale));
+        orchestrator.fibers.remove(parent);
+        let orphan = insert(&mut orchestrator, Some(run));
+        assert!(!orchestrator.fibers.contains_key(orphan));
     }
 }
