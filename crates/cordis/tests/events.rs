@@ -131,7 +131,7 @@ impl Component for Recorder {
 #[tokio::test]
 async fn a_fiber_s_listeners_are_removed_when_the_fiber_unloads() {
     let app = App::new();
-    let recorder = app.insert::<Recorder>(json!({ "label": "unload" })).await;
+    let recorder = app.insert::<Recorder>(json!({ "label": "unload" }));
     app.settled().await;
     app.events().emit::<Appended>("while active".into());
 
@@ -166,13 +166,13 @@ impl Component for Stall {
 #[tokio::test]
 async fn listeners_of_a_failed_or_cancelled_activation_are_removed() {
     let app = App::new();
-    let failed = app.insert::<Stall>(json!({ "label": "failed", "fail": true })).await;
+    let failed = app.insert::<Stall>(json!({ "label": "failed", "fail": true }));
     app.settled().await;
     assert_eq!(app.status(failed).await, Some(Status::Failed("stalled".into())));
     app.events().emit::<Appended>("event".into());
     assert!(seen_by("failed").is_empty());
 
-    let stalled = app.insert::<Stall>(json!({ "label": "cancelled", "fail": false })).await;
+    let stalled = app.insert::<Stall>(json!({ "label": "cancelled", "fail": false }));
     loop {
         app.events().emit::<Appended>("probe".into());
         if !seen_by("cancelled").is_empty() {

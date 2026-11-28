@@ -61,9 +61,9 @@ struct Reviewer;
 impl Component for Reviewer {
     async fn activate(cx: Cx<Self>, config: Named) -> Result<Self> {
         let sub = cx.isolate::<dyn Tools>();
-        sub.plugin::<Registry>(Named { name: format!("{}-registry", config.name) }).await?;
-        sub.plugin::<Agent>(Named { name: format!("{}-inner", config.name) }).await?;
-        cx.plugin::<Agent>(Named { name: format!("{}-outer", config.name) }).await?;
+        sub.plugin::<Registry>(Named { name: format!("{}-registry", config.name) })?;
+        sub.plugin::<Agent>(Named { name: format!("{}-inner", config.name) })?;
+        cx.plugin::<Agent>(Named { name: format!("{}-outer", config.name) })?;
         Ok(Reviewer)
     }
 }
@@ -79,8 +79,8 @@ fn named_json(name: &str) -> serde_json::Value {
 #[tokio::test]
 async fn an_isolated_key_resolves_to_the_provider_inside_the_realm() {
     let app = App::new();
-    app.insert::<Registry>(named_json("root")).await;
-    let reviewer = app.insert::<Reviewer>(named_json("iso")).await;
+    app.insert::<Registry>(named_json("root"));
+    let reviewer = app.insert::<Reviewer>(named_json("iso"));
     app.settled().await;
 
     // Two providers of one key run at once, one per realm.
@@ -97,8 +97,8 @@ async fn an_isolated_key_resolves_to_the_provider_inside_the_realm() {
 #[tokio::test]
 async fn a_consumer_in_a_realm_without_a_provider_waits() {
     let app = App::new();
-    app.insert::<Registry>(named_json("shared")).await;
-    let alone = app.isolate::<dyn Tools>().plugin::<Agent>(named("alone")).await.unwrap();
+    app.insert::<Registry>(named_json("shared"));
+    let alone = app.isolate::<dyn Tools>().plugin::<Agent>(named("alone")).unwrap();
     app.settled().await;
     assert_eq!(alone.status().await, Some(Status::Inactive));
     assert!(seen("alone").is_empty());
@@ -108,9 +108,9 @@ async fn a_consumer_in_a_realm_without_a_provider_waits() {
 async fn a_named_realm_is_shared_by_every_scope_that_names_it() {
     let app = App::new();
     let tenant = Realm::named("tenant-a");
-    let registry = app.isolate_in::<dyn Tools>(&tenant).plugin::<Registry>(named("tenant-a")).await.unwrap();
-    app.isolate_in::<dyn Tools>(&Realm::named("tenant-a")).plugin::<Agent>(named("tenant-agent")).await.unwrap();
-    app.isolate_in::<dyn Tools>(&Realm::named("tenant-b")).plugin::<Agent>(named("other-agent")).await.unwrap();
+    let registry = app.isolate_in::<dyn Tools>(&tenant).plugin::<Registry>(named("tenant-a")).unwrap();
+    app.isolate_in::<dyn Tools>(&Realm::named("tenant-a")).plugin::<Agent>(named("tenant-agent")).unwrap();
+    app.isolate_in::<dyn Tools>(&Realm::named("tenant-b")).plugin::<Agent>(named("other-agent")).unwrap();
     app.settled().await;
 
     assert_eq!(seen("tenant-agent"), ["tenant-a"]);
@@ -130,7 +130,7 @@ struct Spawner;
 
 impl Component for Spawner {
     async fn activate(cx: Cx<Self>, config: Named) -> Result<Self> {
-        cx.plugin::<Agent>(config).await?;
+        cx.plugin::<Agent>(config)?;
         Ok(Spawner)
     }
 }
@@ -138,13 +138,13 @@ impl Component for Spawner {
 #[tokio::test]
 async fn descendants_inherit_the_realms_of_their_scope() {
     let app = App::new();
-    app.insert::<Registry>(named_json("root")).await;
+    app.insert::<Registry>(named_json("root"));
     let realm = Realm::new();
     let sub = app.isolate_in::<dyn Tools>(&realm);
-    sub.plugin::<Registry>(named("private")).await.unwrap();
-    sub.plugin::<Spawner>(named("grandchild")).await.unwrap();
+    sub.plugin::<Registry>(named("private")).unwrap();
+    sub.plugin::<Spawner>(named("grandchild")).unwrap();
     // `Realm::shared` undoes the inherited isolation.
-    sub.isolate_in::<dyn Tools>(&Realm::shared()).plugin::<Spawner>(named("rejoined")).await.unwrap();
+    sub.isolate_in::<dyn Tools>(&Realm::shared()).plugin::<Spawner>(named("rejoined")).unwrap();
     app.settled().await;
 
     assert_eq!(seen("grandchild"), ["private"]);
@@ -217,7 +217,7 @@ struct Sandbox;
 
 impl Component for Sandbox {
     async fn activate(cx: Cx<Self>, config: Named) -> Result<Self> {
-        cx.intercept::<dyn Fs>(|fs| Arc::new(ReadOnly(fs))).plugin::<Reader>(config).await?;
+        cx.intercept::<dyn Fs>(|fs| Arc::new(ReadOnly(fs))).plugin::<Reader>(config)?;
         Ok(Sandbox)
     }
 }
@@ -225,10 +225,10 @@ impl Component for Sandbox {
 #[tokio::test]
 async fn interception_changes_only_the_view_of_consumers_under_the_scope() {
     let app = App::new();
-    app.insert::<LocalFs>(json!(null)).await;
-    app.insert::<Reader>(named_json("plain")).await;
-    app.intercept::<dyn Fs>(|fs| Arc::new(Under("/work", fs))).plugin::<Reader>(named("work")).await.unwrap();
-    app.insert::<Sandbox>(named_json("sandboxed")).await;
+    app.insert::<LocalFs>(json!(null));
+    app.insert::<Reader>(named_json("plain"));
+    app.intercept::<dyn Fs>(|fs| Arc::new(Under("/work", fs))).plugin::<Reader>(named("work")).unwrap();
+    app.insert::<Sandbox>(named_json("sandboxed"));
     app.settled().await;
 
     assert_eq!(view("plain"), "/");
@@ -241,13 +241,12 @@ async fn interception_changes_only_the_view_of_consumers_under_the_scope() {
 #[tokio::test]
 async fn nested_interceptions_apply_outermost_first() {
     let app = App::new();
-    app.insert::<LocalFs>(json!(null)).await;
+    app.insert::<LocalFs>(json!(null));
     // The app scope narrows to /jail, then the sandbox inside marks it read-only.
-    app.intercept::<dyn Fs>(|fs| Arc::new(Under("/jail", fs))).plugin::<Sandbox>(named("nested")).await.unwrap();
+    app.intercept::<dyn Fs>(|fs| Arc::new(Under("/jail", fs))).plugin::<Sandbox>(named("nested")).unwrap();
     app.intercept::<dyn Fs>(|fs| Arc::new(Under("/a", fs)))
         .intercept::<dyn Fs>(|fs| Arc::new(Under("/b", fs)))
         .plugin::<Reader>(named("chained"))
-        .await
         .unwrap();
     app.settled().await;
     assert_eq!(view("nested"), "/jail/ (ro)");

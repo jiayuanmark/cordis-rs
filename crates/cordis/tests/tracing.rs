@@ -269,8 +269,8 @@ struct SubAgentParent;
 
 impl Component for SubAgentParent {
     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
-        cx.plugin::<ChildWorker>(()).await?;
-        cx.in_span(Span::none()).plugin::<DetachedWorker>(()).await?;
+        cx.plugin::<ChildWorker>(())?;
+        cx.in_span(Span::none()).plugin::<DetachedWorker>(())?;
         Ok(Self)
     }
 }
@@ -284,9 +284,8 @@ async fn in_span_parents_subtree_and_span_none_detaches() {
     let turn = tracing::info_span!("turn", session = "s1");
     let turn_id = turn.id().unwrap().into_u64();
 
-    let fiber = async { app.in_span(Span::current()).plugin::<SubAgentParent>(()).await.unwrap() }
-        .instrument(turn.clone())
-        .await;
+    let fiber =
+        async { app.in_span(Span::current()).plugin::<SubAgentParent>(()).unwrap() }.instrument(turn.clone()).await;
     app.settled().await;
 
     let spans = recorder.spans();
@@ -360,9 +359,9 @@ async fn events_propagate_emitter_span_and_record_debug_middleware_spans() {
     let _guard = tracing::subscriber::set_default(recorder.clone());
 
     let app = App::new();
-    let _auth = app.plugin::<AuthMiddleware>(()).await.unwrap();
+    let _auth = app.plugin::<AuthMiddleware>(()).unwrap();
     app.settled().await;
-    let _limit = app.plugin::<LimitMiddleware>(()).await.unwrap();
+    let _limit = app.plugin::<LimitMiddleware>(()).unwrap();
     app.settled().await;
     let _detached = app.events().on::<TestEmit>().listen(|_| tracing::info!("detached-emit"));
 
@@ -446,7 +445,7 @@ async fn info_only_subscriber_preserves_emitter_span_through_events() {
     let _guard = tracing::subscriber::set_default(recorder.clone());
 
     let app = App::new();
-    let _limit = app.plugin::<LimitMiddleware>(()).await.unwrap();
+    let _limit = app.plugin::<LimitMiddleware>(()).unwrap();
     app.settled().await;
 
     let tool_run = tracing::info_span!("tool.run", tool = "read");
@@ -525,13 +524,13 @@ async fn steps_unblocked_by_other_fibers_link_back_to_the_request() {
     let boot = tracing::info_span!("boot");
     let boot_id = boot.id().unwrap().into_u64();
     let bottom = async {
-        app.insert::<Top>(serde_json::Value::Null).await;
-        app.insert::<Right>(serde_json::Value::Null).await;
-        app.insert::<Left>(serde_json::Value::Null).await;
-        app.insert::<Chain4>(serde_json::Value::Null).await;
-        app.insert::<Chain3>(serde_json::Value::Null).await;
-        app.insert::<Chain2>(serde_json::Value::Null).await;
-        app.insert::<Chain1>(serde_json::Value::Null).await
+        app.insert::<Top>(serde_json::Value::Null);
+        app.insert::<Right>(serde_json::Value::Null);
+        app.insert::<Left>(serde_json::Value::Null);
+        app.insert::<Chain4>(serde_json::Value::Null);
+        app.insert::<Chain3>(serde_json::Value::Null);
+        app.insert::<Chain2>(serde_json::Value::Null);
+        app.insert::<Chain1>(serde_json::Value::Null)
     }
     .instrument(boot)
     .await;

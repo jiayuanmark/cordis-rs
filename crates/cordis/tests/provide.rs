@@ -118,13 +118,13 @@ async fn app_provide_publishes_trait_objects_foreign_types_and_feeds_yaml_rows()
     let app = App::new();
     let log: Log = Arc::default();
 
-    let worker = app.plugin::<Worker>(log.clone()).await.unwrap();
+    let worker = app.plugin::<Worker>(log.clone()).unwrap();
     app.settled().await;
     assert_eq!(worker.status().await, Some(Status::Inactive));
 
     // Unsized coercion (`Arc<SimpleTools>` -> `Arc<dyn Tools>`) and a concrete foreign type.
-    let tools = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("host"))).await.unwrap();
-    let pool = app.provide::<DbPool>(Arc::new(ForeignPool { max_conns: 8 })).await.unwrap();
+    let tools = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("host"))).unwrap();
+    let pool = app.provide::<DbPool>(Arc::new(ForeignPool { max_conns: 8 })).unwrap();
     app.settled().await;
 
     assert_eq!(tools.status().await, Some(Status::Active));
@@ -160,8 +160,8 @@ async fn update_reloads_consumers_and_dispose_tears_down_consumers_before_droppi
     let app = App::new();
     let log: Log = Arc::default();
 
-    let provider = app.provide::<dyn Tools>(Arc::new(SimpleTools::tracked("v1", log.clone()))).await.unwrap();
-    let _consumer = app.plugin::<ToolsConsumer>(log.clone()).await.unwrap();
+    let provider = app.provide::<dyn Tools>(Arc::new(SimpleTools::tracked("v1", log.clone()))).unwrap();
+    let _consumer = app.plugin::<ToolsConsumer>(log.clone()).unwrap();
     app.settled().await;
     assert_eq!(entries(&log), vec!["+consumer(v1)"]);
 
@@ -190,7 +190,7 @@ struct ParentProvider;
 impl Component for ParentProvider {
     async fn activate(cx: Cx<Self>, log: Log) -> Result<Self> {
         // Providing a `dyn Trait` key inside `Component::activate` must be `Send` across `.await`.
-        let child = cx.provide::<dyn Tools>(Arc::new(SimpleTools::tracked("child", log))).await?;
+        let child = cx.provide::<dyn Tools>(Arc::new(SimpleTools::tracked("child", log)))?;
         assert!(child.status().await.is_some());
         Ok(Self)
     }
@@ -204,7 +204,7 @@ async fn cx_provide_retires_with_parent_and_rejects_late_calls() {
     // Also prove `App::provide::<dyn Trait>` is `Send` inside `tokio::spawn`.
     let spawned_app = app.clone();
     let spawned_fiber = tokio::spawn(async move {
-        let f = spawned_app.provide::<DbPool>(Arc::new(ForeignPool { max_conns: 4 })).await?;
+        let f = spawned_app.provide::<DbPool>(Arc::new(ForeignPool { max_conns: 4 }))?;
         Ok::<_, cordis::Error>(f)
     })
     .await
@@ -214,8 +214,8 @@ async fn cx_provide_retires_with_parent_and_rejects_late_calls() {
     assert_eq!(app.get::<DbPool>().await.unwrap().max_conns, 4);
     spawned_fiber.dispose();
 
-    let parent = app.plugin::<ParentProvider>(log.clone()).await.unwrap();
-    let consumer = app.plugin::<ToolsConsumer>(log.clone()).await.unwrap();
+    let parent = app.plugin::<ParentProvider>(log.clone()).unwrap();
+    let consumer = app.plugin::<ToolsConsumer>(log.clone()).unwrap();
     app.settled().await;
 
     assert_eq!(consumer.status().await, Some(Status::Active));
@@ -233,12 +233,12 @@ async fn cx_provide_retires_with_parent_and_rejects_late_calls() {
     }
 
     let kept_slot: Arc<Mutex<Option<Cx<KeepCx>>>> = Arc::default();
-    let keeper = app.plugin::<KeepCx>(kept_slot.clone()).await.unwrap();
+    let keeper = app.plugin::<KeepCx>(kept_slot.clone()).unwrap();
     app.settled().await;
     let stale_cx = kept_slot.lock().unwrap().take().unwrap();
     keeper.dispose();
     app.settled().await;
-    assert!(stale_cx.provide::<dyn Tools>(Arc::new(SimpleTools::new("late"))).await.is_err());
+    assert!(stale_cx.provide::<dyn Tools>(Arc::new(SimpleTools::new("late"))).is_err());
 
     // Disposing the parent retires its `Provide<dyn Tools>` child and deactivates the consumer.
     parent.dispose();
@@ -268,20 +268,19 @@ async fn provide_respects_realms_interception_and_exclusivity() {
     let iso_log: Log = Arc::default();
     let intercepted_log: Log = Arc::default();
 
-    let first = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("shared-1"))).await.unwrap();
-    let second = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("shared-2"))).await.unwrap();
-    let _shared_consumer = app.plugin::<ToolsConsumer>(shared_log.clone()).await.unwrap();
+    let first = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("shared-1"))).unwrap();
+    let second = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("shared-2"))).unwrap();
+    let _shared_consumer = app.plugin::<ToolsConsumer>(shared_log.clone()).unwrap();
 
     // Isolated scope provides its own value without colliding with the shared realm.
     let sub = app.isolate::<dyn Tools>();
-    let _iso_provider = sub.provide::<dyn Tools>(Arc::new(SimpleTools::new("isolated"))).await.unwrap();
-    let _iso_consumer = sub.plugin::<ToolsConsumer>(iso_log.clone()).await.unwrap();
+    let _iso_provider = sub.provide::<dyn Tools>(Arc::new(SimpleTools::new("isolated"))).unwrap();
+    let _iso_consumer = sub.plugin::<ToolsConsumer>(iso_log.clone()).unwrap();
 
     // Interception wraps a `Provide<dyn Tools>` value for consumers under the scope.
     let _intercepted = app
         .intercept::<dyn Tools>(|inner| Arc::new(PrefixedTools { prefix: "ro", inner }))
         .plugin::<ToolsConsumer>(intercepted_log.clone())
-        .await
         .unwrap();
 
     app.settled().await;
@@ -323,14 +322,13 @@ async fn provide_works_with_when_and_optional() {
                 Ok(())
             }
         })
-        .await
         .unwrap();
-    let opt = app.optional::<dyn Tools>().await.unwrap();
+    let opt = app.optional::<dyn Tools>().unwrap();
     app.settled().await;
     assert!(opt.get().is_none());
 
     let provider: cordis::Fiber<Provide<dyn Tools>> =
-        app.provide::<dyn Tools>(Arc::new(SimpleTools::new("a"))).await.unwrap();
+        app.provide::<dyn Tools>(Arc::new(SimpleTools::new("a"))).unwrap();
     app.settled().await;
     assert_eq!(opt.get().unwrap().label(), "a");
     assert_eq!(entries(&log), vec!["+when(a)"]);
@@ -362,7 +360,7 @@ struct YamlParentProvidingTools;
 
 impl Component for YamlParentProvidingTools {
     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
-        cx.provide::<dyn Tools>(Arc::new(SimpleTools::new("from-yaml-child"))).await?;
+        cx.provide::<dyn Tools>(Arc::new(SimpleTools::new("from-yaml-child")))?;
         Ok(Self)
     }
 }
@@ -378,7 +376,6 @@ async fn loader_treats_live_external_providers_as_satisfied_per_realm() {
     let sandbox_provider = app
         .isolate_in::<dyn Tools>(&Realm::named("sandbox"))
         .provide::<dyn Tools>(Arc::new(SimpleTools::new("sandbox")))
-        .await
         .unwrap();
 
     let warnings = loader
@@ -405,7 +402,7 @@ plugins:
 
     // A child fiber under a host-inserted parent also counts as an external provider.
     let log: Log = Arc::default();
-    let host_parent = app.plugin::<ParentProvider>(log).await.unwrap();
+    let host_parent = app.plugin::<ParentProvider>(log).unwrap();
     app.settled().await;
     let warnings = loader
         .apply_yaml(
@@ -492,7 +489,7 @@ async fn loader_warns_on_duplicate_providers_against_rows_and_external_fibers() 
     catalog.register::<YamlToolsProvider>("tools");
     let mut loader = Loader::new(app.clone(), catalog);
 
-    let host_shared = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("host"))).await.unwrap();
+    let host_shared = app.provide::<dyn Tools>(Arc::new(SimpleTools::new("host"))).unwrap();
     app.settled().await;
 
     // Different realm: no conflict with the shared-realm host provider.
@@ -511,7 +508,6 @@ plugins:
     let host_sandbox = app
         .isolate_in::<dyn Tools>(&Realm::named("sandbox"))
         .provide::<dyn Tools>(Arc::new(SimpleTools::new("host-sandbox")))
-        .await
         .unwrap();
     let warnings = loader
         .apply_yaml(

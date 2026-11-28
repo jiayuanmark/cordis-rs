@@ -142,12 +142,12 @@ async fn status(app: &App, ids: &[FiberId]) -> Vec<Option<Status>> {
 async fn activation_cascades_to_dependents_and_teardown_runs_consumers_first() {
     let app = App::new();
     let tag = json!({ "tag": "cascade" });
-    let grep = app.insert::<GrepTool>(tag.clone()).await;
-    let tools = app.insert::<ToolRegistry>(tag).await;
+    let grep = app.insert::<GrepTool>(tag.clone());
+    let tools = app.insert::<ToolRegistry>(tag);
     app.settled().await;
     assert_eq!(status(&app, &[tools, grep]).await, [Some(Status::Inactive), Some(Status::Inactive)]);
 
-    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "cascade", "text": "v1" })).await;
+    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "cascade", "text": "v1" }));
     app.settled().await;
     assert_eq!(status(&app, &[prompt, tools, grep]).await, [const { Some(Status::Active) }; 3]);
     assert_eq!(app.get::<dyn Tools>().await.unwrap().names(), ["grep"]);
@@ -165,10 +165,10 @@ async fn activation_cascades_to_dependents_and_teardown_runs_consumers_first() {
 #[tokio::test]
 async fn a_waiting_provider_takes_over_and_dependents_reload_against_it() {
     let app = App::new();
-    let first = app.insert::<StaticPrompt>(json!({ "tag": "failover", "text": "a" })).await;
-    let tools = app.insert::<ToolRegistry>(json!({ "tag": "failover" })).await;
+    let first = app.insert::<StaticPrompt>(json!({ "tag": "failover", "text": "a" }));
+    let tools = app.insert::<ToolRegistry>(json!({ "tag": "failover" }));
     app.settled().await;
-    let second = app.insert::<StaticPrompt>(json!({ "tag": "failover", "text": "b" })).await;
+    let second = app.insert::<StaticPrompt>(json!({ "tag": "failover", "text": "b" }));
     app.settled().await;
     assert_eq!(app.status(second).await, Some(Status::Inactive));
 
@@ -191,8 +191,8 @@ async fn a_waiting_provider_takes_over_and_dependents_reload_against_it() {
 #[tokio::test]
 async fn a_configuration_update_reloads_the_fiber_and_its_dependents() {
     let app = App::new();
-    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "update", "text": "v1" })).await;
-    app.insert::<ToolRegistry>(json!({ "tag": "update" })).await;
+    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "update", "text": "v1" }));
+    app.insert::<ToolRegistry>(json!({ "tag": "update" }));
     app.settled().await;
 
     app.update(prompt, json!({ "tag": "update", "text": "v2" }));
@@ -227,8 +227,8 @@ impl Component for Flaky {
 #[tokio::test]
 async fn a_failed_activation_is_isolated_and_retried_after_a_configuration_change() {
     let app = App::new();
-    let flaky = app.insert::<Flaky>(json!({ "fail": true })).await;
-    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "failure", "text": "ok" })).await;
+    let flaky = app.insert::<Flaky>(json!({ "fail": true }));
+    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "failure", "text": "ok" }));
     app.settled().await;
     assert_eq!(app.status(flaky).await, Some(Status::Failed("configured to fail".into())));
     assert_eq!(app.status(prompt).await, Some(Status::Active));
@@ -276,8 +276,8 @@ impl Component for WebServer {
 #[tokio::test]
 async fn a_failed_consumer_retries_when_its_provider_restarts() {
     let app = App::new();
-    let db = app.insert::<Postgres>(json!({ "ready": false })).await;
-    let web = app.insert::<WebServer>(json!(null)).await;
+    let db = app.insert::<Postgres>(json!({ "ready": false }));
+    let web = app.insert::<WebServer>(json!(null));
     app.settled().await;
     assert_eq!(app.status(web).await, Some(Status::Failed("database not ready".into())));
 
@@ -304,8 +304,8 @@ impl Component for Slow {
 #[tokio::test]
 async fn losing_a_dependency_cancels_an_activation_and_reverts_its_partial_effects() {
     let app = App::new();
-    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "cancel", "text": "x" })).await;
-    let slow = app.insert::<Slow>(json!({ "tag": "cancel" })).await;
+    let prompt = app.insert::<StaticPrompt>(json!({ "tag": "cancel", "text": "x" }));
+    let slow = app.insert::<Slow>(json!({ "tag": "cancel" }));
     while !journal("cancel").iter().any(|entry| entry == "activation started") {
         tokio::task::yield_now().await;
     }
@@ -361,8 +361,8 @@ impl Component for Server {
 #[tokio::test]
 async fn a_competing_provider_waits_while_the_first_is_still_starting() {
     let app = App::new();
-    let first = app.insert::<Server>(json!({ "tag": "starting", "name": "a" })).await;
-    let second = app.insert::<Server>(json!({ "tag": "starting", "name": "b" })).await;
+    let first = app.insert::<Server>(json!({ "tag": "starting", "name": "a" }));
+    let second = app.insert::<Server>(json!({ "tag": "starting", "name": "b" }));
     app.settled().await;
     assert_eq!(status(&app, &[first, second]).await, [Some(Status::Active), Some(Status::Inactive)]);
     assert_eq!(journal("starting"), ["start a"]);
@@ -371,9 +371,9 @@ async fn a_competing_provider_waits_while_the_first_is_still_starting() {
 #[tokio::test]
 async fn a_waiting_provider_starts_only_after_the_first_has_fully_stopped() {
     let app = App::new();
-    let first = app.insert::<Server>(json!({ "tag": "stopping", "name": "a" })).await;
+    let first = app.insert::<Server>(json!({ "tag": "stopping", "name": "a" }));
     app.settled().await;
-    let second = app.insert::<Server>(json!({ "tag": "stopping", "name": "b" })).await;
+    let second = app.insert::<Server>(json!({ "tag": "stopping", "name": "b" }));
     app.remove(first);
     app.settled().await;
     assert_eq!(app.status(second).await, Some(Status::Active));
@@ -383,9 +383,9 @@ async fn a_waiting_provider_starts_only_after_the_first_has_fully_stopped() {
 #[tokio::test]
 async fn a_configuration_update_keeps_the_key_from_a_waiting_provider() {
     let app = App::new();
-    let first = app.insert::<Server>(json!({ "tag": "reload", "name": "a1" })).await;
+    let first = app.insert::<Server>(json!({ "tag": "reload", "name": "a1" }));
     app.settled().await;
-    let second = app.insert::<Server>(json!({ "tag": "reload", "name": "b" })).await;
+    let second = app.insert::<Server>(json!({ "tag": "reload", "name": "b" }));
     app.update(first, json!({ "tag": "reload", "name": "a2" }));
     app.settled().await;
     assert_eq!(status(&app, &[first, second]).await, [Some(Status::Active), Some(Status::Inactive)]);
@@ -396,8 +396,8 @@ async fn a_configuration_update_keeps_the_key_from_a_waiting_provider() {
 #[tokio::test]
 async fn a_failed_provider_frees_the_key_for_a_waiting_one() {
     let app = App::new();
-    let first = app.insert::<Server>(json!({ "tag": "failed", "name": "a", "fail": true })).await;
-    let second = app.insert::<Server>(json!({ "tag": "failed", "name": "b" })).await;
+    let first = app.insert::<Server>(json!({ "tag": "failed", "name": "a", "fail": true }));
+    let second = app.insert::<Server>(json!({ "tag": "failed", "name": "b" }));
     app.settled().await;
     assert_eq!(
         status(&app, &[first, second]).await,
@@ -488,7 +488,7 @@ async fn the_loader_mounts_rows_that_wait_for_a_provider() {
     app.settled().await;
     let tools = loader.fiber("tools").unwrap();
     assert_eq!(app.status(tools).await, Some(Status::Inactive));
-    app.insert::<StaticPrompt>(json!({ "tag": "wait", "text": "host" })).await;
+    app.insert::<StaticPrompt>(json!({ "tag": "wait", "text": "host" }));
     app.settled().await;
     assert_eq!(app.status(tools).await, Some(Status::Active));
 

@@ -98,8 +98,8 @@ fn the_attribute_declares_keys_in_order() {
 #[tokio::test]
 async fn a_generic_component_provides_through_its_declared_key() {
     let app = App::new();
-    let provider = app.insert::<Provider<Alpha>>(json!(null)).await;
-    let bare = app.insert::<Bare>(json!(null)).await;
+    let provider = app.insert::<Provider<Alpha>>(json!(null));
+    let bare = app.insert::<Bare>(json!(null));
     app.settled().await;
     assert_eq!(app.status(provider).await, Some(Status::Active));
     assert_eq!(app.status(bare).await, Some(Status::Active));
@@ -109,9 +109,9 @@ async fn a_generic_component_provides_through_its_declared_key() {
 #[tokio::test]
 async fn deps_resolve_into_the_generated_struct() {
     let app = App::new();
-    let consumer = app.insert::<Consumer>(json!(null)).await;
-    app.insert::<Provider<Alpha>>(json!(null)).await;
-    app.insert::<Seven>(json!(null)).await;
+    let consumer = app.insert::<Consumer>(json!(null));
+    app.insert::<Provider<Alpha>>(json!(null));
+    app.insert::<Seven>(json!(null));
     app.settled().await;
     assert_eq!(app.status(consumer).await, Some(Status::Active));
     assert_eq!(app.get::<dyn Report>().await.unwrap().describe(), "alpha 7");
@@ -120,7 +120,7 @@ async fn deps_resolve_into_the_generated_struct() {
 #[tokio::test]
 async fn get_works_inside_a_spawned_task() {
     let app = App::new();
-    app.insert::<Provider<Alpha>>(json!(null)).await;
+    app.insert::<Provider<Alpha>>(json!(null));
     app.settled().await;
     let task = tokio::spawn({
         let app = app.clone();
@@ -133,7 +133,7 @@ async fn get_works_inside_a_spawned_task() {
 async fn get_reads_the_provider_when_awaited() {
     let app = App::new();
     let get = app.get::<dyn Named>();
-    app.insert::<Provider<Alpha>>(json!(null)).await;
+    app.insert::<Provider<Alpha>>(json!(null));
     app.settled().await;
     assert_eq!(get.await.map(|named| named.name()), Some("alpha"));
 }
@@ -169,7 +169,7 @@ named!(Beta: Second = "beta");
 #[tokio::test]
 async fn a_component_declared_by_a_macro_provides_its_key() {
     let app = App::new();
-    app.insert::<Beta>(json!(null)).await;
+    app.insert::<Beta>(json!(null));
     app.settled().await;
     assert_eq!(app.get::<Second>().await.unwrap().name(), "beta");
 }

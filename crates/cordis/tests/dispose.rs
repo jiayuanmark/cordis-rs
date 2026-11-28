@@ -99,7 +99,7 @@ impl Component for Stack {
 #[tokio::test]
 async fn undos_run_newest_first_one_at_a_time() {
     let app = App::new();
-    let stack = app.insert::<Stack>(tag("stack")).await;
+    let stack = app.insert::<Stack>(tag("stack"));
     app.settled().await;
 
     app.remove(stack);
@@ -129,7 +129,7 @@ impl Component for Ticker {
 #[tokio::test]
 async fn a_task_has_stopped_before_older_undos_run() {
     let app = App::new();
-    let ticker = app.insert::<Ticker>(tag("ticker")).await;
+    let ticker = app.insert::<Ticker>(tag("ticker"));
     app.settled().await;
     assert_eq!(journal("ticker"), Vec::<String>::new());
 
@@ -153,8 +153,8 @@ impl Component for Reader {
 #[tokio::test]
 async fn a_held_service_is_still_undone_on_time_and_consumers_go_first() {
     let app = App::new();
-    let store = app.insert::<MemoryStore>(tag("held")).await;
-    app.insert::<Reader>(tag("held")).await;
+    let store = app.insert::<MemoryStore>(tag("held"));
+    app.insert::<Reader>(tag("held"));
     app.settled().await;
     let held = app.get::<dyn Store>().await.expect("the store is active");
 
@@ -187,7 +187,7 @@ impl Component for Echo {
 #[tokio::test]
 async fn a_listener_is_removed_in_its_place_in_the_list() {
     let app = App::new();
-    let echo = app.insert::<Echo>(tag("echo")).await;
+    let echo = app.insert::<Echo>(tag("echo"));
     app.settled().await;
 
     app.remove(echo);
@@ -213,7 +213,7 @@ impl Component for Branch {
     async fn activate(cx: Cx<Self>, config: Tag) -> Result<Self> {
         let tag = config.tag.clone();
         cx.on_dispose(move || async move { record(&tag, "older undo") });
-        let leaf = cx.plugin::<Leaf>(Tag { tag: config.tag.clone() }).await?;
+        let leaf = cx.plugin::<Leaf>(Tag { tag: config.tag.clone() })?;
         let tag = config.tag;
         cx.on_dispose(move || async move { record(&tag, "newer undo") });
         drop(leaf);
@@ -224,7 +224,7 @@ impl Component for Branch {
 #[tokio::test]
 async fn a_child_is_retired_in_its_place_in_the_list() {
     let app = App::new();
-    let branch = app.insert::<Branch>(tag("branch")).await;
+    let branch = app.insert::<Branch>(tag("branch"));
     app.settled().await;
 
     app.remove(branch);
@@ -279,8 +279,8 @@ impl Drop for Bomb {
 #[tokio::test]
 async fn a_failed_activation_runs_its_async_undos() {
     let app = App::new();
-    app.insert::<MemoryStore>(tag("failed")).await;
-    let unfinished = app.insert::<Unfinished>(json!({ "tag": "failed", "then": "fail" })).await;
+    app.insert::<MemoryStore>(tag("failed"));
+    let unfinished = app.insert::<Unfinished>(json!({ "tag": "failed", "then": "fail" }));
     app.settled().await;
     assert_eq!(app.status(unfinished).await, Some(Status::Failed("unfinished".into())));
     assert_eq!(journal("failed"), ["started", "undone"]);
@@ -289,8 +289,8 @@ async fn a_failed_activation_runs_its_async_undos() {
 #[tokio::test]
 async fn a_cancelled_activation_runs_its_async_undos_even_when_a_local_panics_on_drop() {
     let app = App::new();
-    let store = app.insert::<MemoryStore>(tag("cancelled")).await;
-    let unfinished = app.insert::<Unfinished>(json!({ "tag": "cancelled", "then": "hang" })).await;
+    let store = app.insert::<MemoryStore>(tag("cancelled"));
+    let unfinished = app.insert::<Unfinished>(json!({ "tag": "cancelled", "then": "hang" }));
     until(|| journal("cancelled") == ["started"]).await;
 
     app.remove(store);
@@ -320,7 +320,7 @@ impl Component for Faulty {
 #[tokio::test]
 async fn a_panicking_undo_does_not_stop_the_rest() {
     let app = App::new();
-    let faulty = app.insert::<Faulty>(tag("faulty")).await;
+    let faulty = app.insert::<Faulty>(tag("faulty"));
     app.settled().await;
 
     app.remove(faulty);
@@ -345,7 +345,7 @@ impl Component for Keeper {
 #[tokio::test]
 async fn an_undo_added_after_disposal_runs_at_once() {
     let app = App::new();
-    let keeper = app.insert::<Keeper>(tag("late")).await;
+    let keeper = app.insert::<Keeper>(tag("late"));
     app.settled().await;
     let cx = CONTEXTS.lock().unwrap().as_ref().unwrap()["late"].clone();
     assert!(cx.is_live());
@@ -383,8 +383,8 @@ impl Component for Clinger {
 #[tokio::test]
 async fn dropping_the_app_undoes_consumers_first_even_when_a_listener_keeps_its_cx() {
     let app = App::new();
-    app.insert::<MemoryStore>(tag("dropped")).await;
-    app.insert::<Clinger>(tag("dropped")).await;
+    app.insert::<MemoryStore>(tag("dropped"));
+    app.insert::<Clinger>(tag("dropped"));
     app.settled().await;
     let events = app.events().clone();
     events.emit::<Ping>("before".into());
@@ -404,7 +404,7 @@ impl Component for LateParent {
         let kept = cx.clone();
         cx.on_dispose(move || async move {
             let tag = config.tag.clone();
-            let refused = kept.plugin::<Leaf>(Tag { tag: config.tag }).await.is_err();
+            let refused = kept.plugin::<Leaf>(Tag { tag: config.tag }).is_err();
             record(&tag, format!("plugin refused: {refused}"));
         });
         Err("late parent failed".into())
@@ -414,7 +414,7 @@ impl Component for LateParent {
 #[tokio::test]
 async fn an_activation_that_ended_cannot_instantiate_children_while_it_is_undone() {
     let app = App::new();
-    app.insert::<LateParent>(tag("late-parent")).await;
+    app.insert::<LateParent>(tag("late-parent"));
     app.settled().await;
     assert_eq!(journal("late-parent"), ["plugin refused: true"]);
 }
@@ -460,8 +460,8 @@ impl Component for SearchTool {
 #[tokio::test]
 async fn an_activation_cancelled_mid_step_still_undoes_that_step() {
     let app = App::new();
-    let registry = app.insert::<SlowRegistry>(tag("mid-step")).await;
-    app.insert::<SearchTool>(json!(null)).await;
+    let registry = app.insert::<SlowRegistry>(tag("mid-step"));
+    app.insert::<SearchTool>(json!(null));
     until(|| journal("mid-step") == ["registered search"]).await;
 
     // The registry leaves while the tool's activation is inside `add`, between the effect and
@@ -491,7 +491,7 @@ impl Component for Waiter {
 #[tokio::test]
 async fn dropping_the_app_cancels_a_run_still_activating() {
     let app = App::new();
-    app.insert::<Waiter>(tag("dropped mid-activate")).await;
+    app.insert::<Waiter>(tag("dropped mid-activate"));
     until(|| journal("dropped mid-activate") == ["started"]).await;
 
     drop(app);
@@ -514,7 +514,7 @@ impl Component for Quitter {
 #[tokio::test]
 async fn a_failed_run_is_cancelled() {
     let app = App::new();
-    let quitter = app.insert::<Quitter>(json!(null)).await;
+    let quitter = app.insert::<Quitter>(json!(null));
     app.settled().await;
     assert_eq!(app.status(quitter).await, Some(Status::Failed("quit".into())));
 

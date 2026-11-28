@@ -98,9 +98,9 @@ impl Component for Caller {
 #[tokio::test]
 async fn methods_reach_the_context_and_their_listeners_unload_with_the_fiber() {
     let app = App::new();
-    app.insert::<Salute>(json!({ "text": "hello" })).await;
-    let greeter = app.insert::<Greeter>(json!(null)).await;
-    app.insert::<Caller>(json!(null)).await;
+    app.insert::<Salute>(json!({ "text": "hello" }));
+    let greeter = app.insert::<Greeter>(json!(null));
+    app.insert::<Caller>(json!(null));
     app.settled().await;
     app.events().emit::<Named>("x".into());
     assert_eq!(journal(), ["hello caller", "hello x"]);

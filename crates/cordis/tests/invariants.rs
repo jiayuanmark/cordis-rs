@@ -124,13 +124,13 @@ impl Kind {
         }
     }
 
-    async fn insert(self, app: &App, config: &Config) -> FiberId {
+    fn insert(self, app: &App, config: &Config) -> FiberId {
         let config = serde_json::to_value(config).unwrap();
         match self {
-            Kind::Source => app.insert::<Source>(config).await,
-            Kind::Middle => app.insert::<Middle>(config).await,
-            Kind::Top => app.insert::<Top>(config).await,
-            Kind::Leaf => app.insert::<Leaf>(config).await,
+            Kind::Source => app.insert::<Source>(config),
+            Kind::Middle => app.insert::<Middle>(config),
+            Kind::Top => app.insert::<Top>(config),
+            Kind::Leaf => app.insert::<Leaf>(config),
         }
     }
 }
@@ -332,7 +332,7 @@ async fn run_seed(seed: u64) -> std::result::Result<(), String> {
                     let kind = Kind::ALL[rng.below(Kind::ALL.len())];
                     let config = rng.config(world, next_name);
                     log.push(format!("insert {kind:?} as fiber {next_name}: {config:?}"));
-                    let id = kind.insert(&app, &config).await;
+                    let id = kind.insert(&app, &config);
                     planted.insert(next_name, Planted { id, kind, config });
                     next_name += 1;
                 }
