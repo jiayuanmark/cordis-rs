@@ -156,8 +156,7 @@ impl Component for SessionLog {
                 cx.on_dispose(tools.register("session_stats", handler));
                 Ok(())
             }
-        })
-        .await?;
+        })?;
         Ok(Self { events: cx.events().clone(), log })
     }
 }
@@ -245,7 +244,7 @@ impl Tools for ToolRuntime {
 
 impl Component for ToolRuntime {
     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
-        let metrics = cx.optional::<dyn Metrics>().await?;
+        let metrics = cx.optional::<dyn Metrics>()?;
         Ok(Self { cx, handlers: Arc::default(), metrics })
     }
 }

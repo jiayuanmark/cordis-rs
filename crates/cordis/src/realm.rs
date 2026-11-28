@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -232,7 +231,7 @@ impl Scope {
     /// impl Component for Sandbox {
     ///     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
     ///         // This agent's `cx.deps().fs` refuses writes; everyone else's Fs is unchanged.
-    ///         cx.intercept::<dyn Fs>(|fs| Arc::new(ReadOnly(fs))).plugin::<Agent>(()).await?;
+    ///         cx.intercept::<dyn Fs>(|fs| Arc::new(ReadOnly(fs))).plugin::<Agent>(())?;
     ///         Ok(Sandbox)
     ///     }
     /// }
@@ -269,17 +268,20 @@ impl Scope {
     /// activation; see [`Cx::plugin`](crate::Cx::plugin). From a scope taken from an `App`, it is
     /// a root fiber, which [`Fiber::dispose`] or [`App::remove`](crate::App::remove) retires.
     ///
+    /// Like every method that instantiates a fiber, it returns at once with the fiber's handle;
+    /// the fiber activates later, once the orchestrator gets to it.
+    ///
     /// # Errors
     ///
     /// Returns an error when the fiber the scope was taken from can no longer instantiate
     /// children, or when the app has stopped. In each case no fiber runs.
-    pub async fn plugin<D>(&self, config: D::Config) -> Result<Fiber<D>>
+    pub fn plugin<D>(&self, config: D::Config) -> Result<Fiber<D>>
     where
         D: Component,
         D::Config: Clone + Sync,
     {
         let config = Config::Typed(Arc::new(config));
-        self.spawner.insert(Arc::new(Factory::typed::<D>()), config, self.env.clone()).await
+        self.spawner.insert(Arc::new(Factory::typed::<D>()), config, self.env.clone())
     }
 
     /// Instantiates a [`Provide<K>`] fiber under this scope that publishes an existing `value`
@@ -294,17 +296,9 @@ impl Scope {
     ///
     /// Returns an error when the fiber the scope was taken from can no longer instantiate
     /// children, or when the app has stopped. In each case no fiber runs.
-    pub fn provide<K: Key + ?Sized>(
-        &self,
-        value: Arc<K::Value>,
-    ) -> impl Future<Output = Result<Fiber<Provide<K>>>> + Send + use<K> {
-        // Plain `fn` with `config` and `factory` built before `async move` so the returned future
-        // never holds `<dyn Trait as Key>::Value` across `.await` and stays unconditionally `Send`.
-        let spawner = self.spawner.clone();
-        let env = self.env.clone();
+    pub fn provide<K: Key + ?Sized>(&self, value: Arc<K::Value>) -> Result<Fiber<Provide<K>>> {
         let config = Config::Typed(Arc::new(value));
-        let factory = Arc::new(Factory::typed::<Provide<K>>());
-        async move { spawner.insert(factory, config, env).await }
+        self.spawner.insert(Arc::new(Factory::typed::<Provide<K>>()), config, self.env.clone())
     }
 
     /// Instantiates a fiber under this scope that runs `run` whenever `K` has an active provider
@@ -319,11 +313,11 @@ impl Scope {
     ///
     /// Returns an error when the fiber the scope was taken from can no longer instantiate
     /// children, or when the app has stopped. In each case no fiber runs.
-    pub async fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> Result<Fiber<When<K>>> {
+    pub fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> Result<Fiber<When<K>>> {
         // `plugin::<When<K>>` without its `Config: Clone + Sync` bound, which the compiler cannot
         // prove for every lifetime when `K` is a trait object.
         let config = Config::Typed(Arc::new(WhenRun::new(run)));
-        self.spawner.insert(Arc::new(Factory::typed::<When<K>>()), config, self.env.clone()).await
+        self.spawner.insert(Arc::new(Factory::typed::<When<K>>()), config, self.env.clone())
     }
 
     /// Returns a live [`Optional<K>`] handle backed by a [`when`](Scope::when) fiber under this
@@ -340,27 +334,20 @@ impl Scope {
     ///
     /// Returns an error when the fiber the scope was taken from can no longer instantiate
     /// children, or when the app has stopped. In each case no fiber runs.
-    pub fn optional<K: Key + ?Sized>(&self) -> impl Future<Output = Result<Optional<K>>> + Send + use<K> {
-        // Plain `fn` rather than `async fn`: rustc cannot prove an `async fn` generic over
-        // `dyn Trait` keys `Send` when awaited inside `Component::activate` or `tokio::spawn`.
-        let scope = self.clone();
-        async move {
-            let slot: Arc<RwLock<Option<Erased>>> = Arc::new(RwLock::new(None));
-            let cell = slot.clone();
-            let fiber = scope
-                .when::<K>(move |cx, provider| {
-                    let cell = cell.clone();
-                    async move {
-                        *cell.write().expect("optional slot lock is never poisoned") = Some(Erased::new::<K>(provider));
-                        let clear = cell.clone();
-                        cx.on_dispose(Guard::new(move || {
-                            *clear.write().expect("optional slot lock is never poisoned") = None;
-                        }));
-                        Ok(())
-                    }
-                })
-                .await?;
-            Ok(Optional::new(slot, fiber))
-        }
+    pub fn optional<K: Key + ?Sized>(&self) -> Result<Optional<K>> {
+        let slot: Arc<RwLock<Option<Erased>>> = Arc::new(RwLock::new(None));
+        let cell = slot.clone();
+        let fiber = self.when::<K>(move |cx, provider| {
+            let cell = cell.clone();
+            async move {
+                *cell.write().expect("optional slot lock is never poisoned") = Some(Erased::new::<K>(provider));
+                let clear = cell.clone();
+                cx.on_dispose(Guard::new(move || {
+                    *clear.write().expect("optional slot lock is never poisoned") = None;
+                }));
+                Ok(())
+            }
+        })?;
+        Ok(Optional::new(slot, fiber))
     }
 }

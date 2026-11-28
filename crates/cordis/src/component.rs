@@ -221,7 +221,7 @@ where
 ///
 /// impl Component for Cache {
 ///     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
-///         let metrics = cx.optional::<dyn Metrics>().await?;
+///         let metrics = cx.optional::<dyn Metrics>()?;
 ///         Ok(Cache { metrics })
 ///     }
 /// }
@@ -350,6 +350,10 @@ impl<C: Component> Cx<C> {
     /// configuration with `D::Config`, or disposes of it early. The parent does not wait for its
     /// children to finish unloading.
     ///
+    /// It returns at once, without waiting for the orchestrator, so an ordinary method can call
+    /// it too. The child activates later, once the orchestrator gets to it, so its
+    /// [`status`](Fiber::status) may still be `Inactive` right after the call.
+    ///
     /// ```
     /// use cordis::{Component, Cx, Result, component};
     ///
@@ -368,8 +372,8 @@ impl<C: Component> Cx<C> {
     /// }
     ///
     /// impl Server {
-    ///     async fn accept(&self) -> Result<()> {
-    ///         let agent = self.cx.plugin::<Agent>(()).await?;
+    ///     fn accept(&self) -> Result<()> {
+    ///         let agent = self.cx.plugin::<Agent>(())?;
     ///         // ... and once the agent's work is done, before the server unloads:
     ///         agent.dispose();
     ///         Ok(())
@@ -387,12 +391,12 @@ impl<C: Component> Cx<C> {
     ///
     /// Returns an error when this fiber is leaving or its activation has ended (see
     /// [`is_live`](Cx::is_live)), or when the app has stopped. In each case no child runs.
-    pub async fn plugin<D>(&self, config: D::Config) -> Result<Fiber<D>>
+    pub fn plugin<D>(&self, config: D::Config) -> Result<Fiber<D>>
     where
         D: Component,
         D::Config: Clone + Sync,
     {
-        self.control.scope().plugin::<D>(config).await
+        self.control.scope().plugin::<D>(config)
     }
 
     /// Instantiates a child fiber under this fiber that publishes an existing `value` under key
@@ -431,7 +435,7 @@ impl<C: Component> Cx<C> {
     /// impl Component for Coordinator {
     ///     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
     ///         let sub = cx.isolate::<dyn Tools>();
-    ///         sub.provide::<dyn Tools>(Arc::new(ScopedTools("subagent"))).await?;
+    ///         sub.provide::<dyn Tools>(Arc::new(ScopedTools("subagent")))?;
     ///         Ok(Coordinator)
     ///     }
     /// }
@@ -441,10 +445,7 @@ impl<C: Component> Cx<C> {
     ///
     /// Returns an error when this fiber is leaving or its activation has ended (see
     /// [`is_live`](Cx::is_live)), or when the app has stopped. In each case no child runs.
-    pub fn provide<K: Key + ?Sized>(
-        &self,
-        value: Arc<K::Value>,
-    ) -> impl Future<Output = Result<Fiber<Provide<K>>>> + Send + use<C, K> {
+    pub fn provide<K: Key + ?Sized>(&self, value: Arc<K::Value>) -> Result<Fiber<Provide<K>>> {
         self.control.scope().provide::<K>(value)
     }
 
@@ -480,8 +481,7 @@ impl<C: Component> Cx<C> {
     ///         cx.when::<dyn Tools>(|cx, tools| async move {
     ///             cx.on_dispose(tools.register("search"));
     ///             Ok(())
-    ///         })
-    ///         .await?;
+    ///         })?;
     ///         Ok(Search)
     ///     }
     /// }
@@ -496,8 +496,8 @@ impl<C: Component> Cx<C> {
     ///
     /// Returns an error when this fiber is leaving or its activation has ended (see
     /// [`is_live`](Cx::is_live)), or when the app has stopped. In each case no child runs.
-    pub async fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> Result<Fiber<When<K>>> {
-        self.control.scope().when::<K>(run).await
+    pub fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> Result<Fiber<When<K>>> {
+        self.control.scope().when::<K>(run)
     }
 
     /// Returns a live [`Optional<K>`] handle backed by a [`when`](Cx::when) child fiber under
@@ -515,7 +515,7 @@ impl<C: Component> Cx<C> {
     ///
     /// Returns an error when this fiber is leaving or its activation has ended (see
     /// [`is_live`](Cx::is_live)), or when the app has stopped. In each case no child runs.
-    pub fn optional<K: Key + ?Sized>(&self) -> impl Future<Output = Result<Optional<K>>> + Send + use<C, K> {
+    pub fn optional<K: Key + ?Sized>(&self) -> Result<Optional<K>> {
         self.control.scope().optional::<K>()
     }
 
@@ -553,8 +553,8 @@ impl<C: Component> Cx<C> {
     ///     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
     ///         // The agent sees this registry, not the app's.
     ///         let sub = cx.isolate::<dyn Tools>();
-    ///         sub.plugin::<Registry>(()).await?;
-    ///         sub.plugin::<Agent>(()).await?;
+    ///         sub.plugin::<Registry>(())?;
+    ///         sub.plugin::<Agent>(())?;
     ///         Ok(Reviewer)
     ///     }
     /// }

@@ -122,7 +122,7 @@ impl Component for Parent {
         let down = tag.clone();
         cx.on_dispose(move || async move { record(&down, "parent down") });
         let name = cx.deps().prompt.text();
-        cx.plugin::<Child>(ChildConfig { tag: tag.clone(), name, slow: config.slow_child }).await?;
+        cx.plugin::<Child>(ChildConfig { tag: tag.clone(), name, slow: config.slow_child })?;
         match config.then.as_str() {
             "fail" => Err("parent failed".into()),
             "hang" => {
@@ -136,13 +136,12 @@ impl Component for Parent {
 
 async fn start(tag: &str, parent: serde_json::Value) -> (App, FiberId, FiberId) {
     let app = App::new();
-    let prompt = app.insert::<StaticPrompt>(json!({ "text": "first" })).await;
+    let prompt = app.insert::<StaticPrompt>(json!({ "text": "first" }));
     let mut config = parent;
     config["tag"] = json!(tag);
-    let parent = app.insert::<Parent>(config).await;
-    while !journal(tag).iter().any(|entry| entry == "first up") {
-        tokio::task::yield_now().await;
-    }
+    let parent = app.insert::<Parent>(config);
+    // Bounded, so a first child that never runs fails the test instead of hanging it.
+    until(async || journal(tag).iter().any(|entry| entry == "first up")).await;
     (app, prompt, parent)
 }
 
@@ -172,7 +171,6 @@ async fn a_child_is_retired_when_its_parent_unloads() {
     let (app, _, parent) = start("unload", json!({})).await;
     let extra = context("unload")
         .plugin::<Child>(ChildConfig { tag: "unload".into(), name: "extra".into(), slow: false })
-        .await
         .unwrap();
     app.settled().await;
     assert_eq!(app.parent(extra.id()).await, Some(parent));
@@ -214,6 +212,24 @@ async fn a_cancelled_activation_retires_its_children() {
 }
 
 #[tokio::test]
+async fn a_child_handle_is_usable_as_soon_as_plugin_returns() {
+    let (app, _, _) = start("handle", json!({})).await;
+    app.settled().await;
+    // Not awaited: `plugin` returns once the insert is queued.
+    let child = context("handle")
+        .plugin::<Child>(ChildConfig { tag: "handle".into(), name: "extra".into(), slow: false })
+        .unwrap();
+    // The insert was queued before this query, so the orchestrator already knows the child.
+    assert!(app.status(child.id()).await.is_some());
+    app.settled().await;
+    assert_eq!(child.status().await, Some(Status::Active));
+    assert_eq!(journal("handle"), ["first up", "extra up"]);
+}
+
+/// The parent instantiates its child and fails without awaiting anything in between, so the
+/// child's insert and the failed activation's completion reach the orchestrator back to back.
+/// They share one queue, so the child is inserted first, runs, and is retired with the run.
+#[tokio::test]
 async fn a_failed_activation_retires_its_children() {
     let (app, _, parent) = start("fail", json!({ "then": "fail" })).await;
     app.settled().await;
@@ -245,7 +261,7 @@ async fn a_context_kept_past_its_activation_cannot_instantiate_children() {
 
     app.remove(parent);
     app.settled().await;
-    let late = cx.plugin::<Child>(ChildConfig { tag: "late".into(), name: "late".into(), slow: false }).await;
+    let late = cx.plugin::<Child>(ChildConfig { tag: "late".into(), name: "late".into(), slow: false });
     assert!(late.is_err());
     app.settled().await;
     assert_eq!(journal("late"), ["first up", "parent down", "first down"]);
@@ -256,7 +272,6 @@ async fn a_child_handle_disposes_the_child_early() {
     let (app, _, parent) = start("dispose", json!({})).await;
     let child = context("dispose")
         .plugin::<Child>(ChildConfig { tag: "dispose".into(), name: "agent".into(), slow: false })
-        .await
         .unwrap();
     app.settled().await;
     assert_eq!(child.status().await, Some(Status::Active));
@@ -271,15 +286,14 @@ async fn a_child_handle_disposes_the_child_early() {
 #[tokio::test]
 async fn a_leaving_fiber_cannot_instantiate_children() {
     let (app, _, parent) = start("leaving", json!({})).await;
-    app.insert::<Watcher>(json!(null)).await;
+    app.insert::<Watcher>(json!(null));
     app.settled().await;
 
     // The watcher's teardown holds the parent in `Leaving`.
     app.remove(parent);
     until(async || app.status(parent).await == Some(Status::Leaving)).await;
-    let late = context("leaving")
-        .plugin::<Child>(ChildConfig { tag: "leaving".into(), name: "late".into(), slow: false })
-        .await;
+    let late =
+        context("leaving").plugin::<Child>(ChildConfig { tag: "leaving".into(), name: "late".into(), slow: false });
     assert!(late.is_err());
 
     WATCH_GATE.notify_one();
@@ -310,7 +324,7 @@ async fn a_child_config_need_not_be_serializable() {
     app.settled().await;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    context("non_serde").plugin::<ChannelChild>(ChannelConfig { label: "child", tx }).await.unwrap();
+    context("non_serde").plugin::<ChannelChild>(ChannelConfig { label: "child", tx }).unwrap();
     app.settled().await;
     assert_eq!(rx.try_recv().unwrap(), "child:first");
 }
@@ -318,9 +332,9 @@ async fn a_child_config_need_not_be_serializable() {
 #[tokio::test]
 async fn a_typed_config_is_cloned_across_reloads_and_replaced_through_the_handle() {
     let app = App::new();
-    let prompt = app.insert::<StaticPrompt>(json!({ "text": "first" })).await;
+    let prompt = app.insert::<StaticPrompt>(json!({ "text": "first" }));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let fiber = app.plugin::<ChannelChild>(ChannelConfig { label: "v1", tx: tx.clone() }).await.unwrap();
+    let fiber = app.plugin::<ChannelChild>(ChannelConfig { label: "v1", tx: tx.clone() }).unwrap();
     app.settled().await;
     assert_eq!(rx.try_recv().unwrap(), "v1:first");
 

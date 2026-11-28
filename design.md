@@ -212,13 +212,12 @@ Both adjust how keys resolve for part of the fiber tree without touching the sha
 ```rust
 // A reviewer runs its own tool registry; the agent inside sees it, nothing outside does.
 let sub = cx.isolate::<dyn Tools>();
-sub.plugin::<ToolRegistry>(()).await?;
-sub.plugin::<AgentLoop>(AgentConfig { role: "reviewer".into() }).await?;
+sub.plugin::<ToolRegistry>(())?;
+sub.plugin::<AgentLoop>(AgentConfig { role: "reviewer".into() })?;
 
 // A sandboxed agent receives a read-only file system without being changed.
 cx.intercept::<dyn Fs>(|fs| Arc::new(ReadOnly(fs)))
-    .plugin::<AgentLoop>(config)
-    .await?;
+    .plugin::<AgentLoop>(config)?;
 ```
 
 ### Realms
@@ -281,7 +280,7 @@ Each fiber also records its **committed view**: the provider of each dependency 
 
 ### Rules
 
-After every command or task completion, the orchestrator settles each affected fiber until nothing changes:
+Commands and task completions arrive on one queue, in the order they were sent, so a child an activation instantiates is inserted before that activation's completion is handled. After each one, the orchestrator settles each affected fiber until nothing changes:
 
 | Fiber is | Condition | Action | Paper rule |
 |---|---|---|---|
@@ -332,7 +331,8 @@ A component instantiates a child fiber with `cx.plugin::<C>(config)` (or a `Prov
 - **Retirement follows the parent's activation.** The child is an entry in the parent's undo list, so it is retired in its place when that list runs: when the activation is cancelled, fails, or unloads. Once the list has run, the orchestrator retires any child still left. A reload is an unload and a fresh activation, so a reloaded parent gets fresh children.
 - **The parent does not wait.** As in the paper's O-Retire, retirement is unconditional, and a parent may finish unloading while a child is still unloading (§4.2.1). Children do not count toward the parent's "relied upon" guard.
 - **A child is an ordinary fiber otherwise.** It activates when its own dependencies have providers and reloads when they change. Its configuration is the component's own `C::Config` value, passed in memory and cloned for each activation, so it can hold channels or `Arc<dyn Trait>` and needs no serde; only rows loaded from YAML or JSON (`Catalog::register`, `App::insert`) require `DeserializeOwned`. `plugin` returns a typed `Fiber<C>` handle with `status`, `update` (which takes `C::Config`, so a wrong type does not compile), and `dispose`, so a parent can retire a child early, such as an agent that finished its task. Like a TS fiber, `Fiber<C>` is a view: dropping it changes nothing. (`Optional<K>`, by contrast, owns its `When<K>` watcher handle and retires it automatically when the last clone drops.) `App::parent` reports the link.
-- **Late requests are refused.** A fiber that is leaving or whose activation has ended gets an error from `plugin`, `provide`, `when`, or `optional`; in the paper's `Unloading` state a fiber performs no more effects. The orchestrator makes the check, so a race cannot leave an orphan.
+- **Instantiating does not wait.** `plugin`, `provide`, `when`, and `optional` (and `App::insert`) pick the new fiber's id themselves, send the insert to the orchestrator, and return the handle at once, so an ordinary method can instantiate a child without `.await`. The child activates once the orchestrator handles the insert.
+- **Late requests are refused.** A fiber that is leaving or whose activation has ended gets an error from `plugin`, `provide`, `when`, or `optional`; in the paper's `Unloading` state a fiber performs no more effects. The call checks this itself, from the run's undo list and a flag the orchestrator clears when the fiber starts leaving or the activation ends. If the activation ends while the insert is on its way, the orchestrator still inserts the child, and the retirement the call already put on the parent's undo list removes it right after, so a race cannot leave an orphan.
 
 ### Leaks
 

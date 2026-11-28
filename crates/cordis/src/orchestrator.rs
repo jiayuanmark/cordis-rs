@@ -1,17 +1,16 @@
 //! The orchestrator: one task that owns every fiber and applies lifecycle transitions.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::FutureExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -22,9 +21,74 @@ use crate::erased::{Config, Factory, Instance};
 use crate::realm::{Env, Slot};
 use crate::{Component, Dispose, Erased, Events, Key, KeyId, Optional, Provide, Realm, Scope, When, WhenAction};
 
-new_key_type! {
-    /// Identity of a fiber: one configured instance of a component.
-    pub struct FiberId;
+/// Identity of a fiber: one configured instance of a component.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FiberId(u64);
+
+impl FiberId {
+    /// Hands out ids in insertion order, so iterating fibers by id visits them as inserted.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl fmt::Debug for FiberId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FiberId({})", self.0)
+    }
+}
+
+/// Values by fiber id, in insertion order.
+struct IdMap<V>(BTreeMap<FiberId, V>);
+
+impl<V> Default for IdMap<V> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<V> IdMap<V> {
+    fn insert(&mut self, id: FiberId, value: V) {
+        self.0.insert(id, value);
+    }
+    fn get(&self, id: FiberId) -> Option<&V> {
+        self.0.get(&id)
+    }
+    fn get_mut(&mut self, id: FiberId) -> Option<&mut V> {
+        self.0.get_mut(&id)
+    }
+    fn contains_key(&self, id: FiberId) -> bool {
+        self.0.contains_key(&id)
+    }
+    fn remove(&mut self, id: FiberId) -> Option<V> {
+        self.0.remove(&id)
+    }
+    fn keys(&self) -> impl Iterator<Item = FiberId> + '_ {
+        self.0.keys().copied()
+    }
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.values()
+    }
+    fn iter(&self) -> impl Iterator<Item = (FiberId, &V)> {
+        self.0.iter().map(|(id, v)| (*id, v))
+    }
+    fn iter_mut(&mut self) -> impl Iterator<Item = (FiberId, &mut V)> {
+        self.0.iter_mut().map(|(id, v)| (*id, v))
+    }
+}
+
+impl<V> std::ops::Index<FiberId> for IdMap<V> {
+    type Output = V;
+    fn index(&self, id: FiberId) -> &V {
+        &self.0[&id]
+    }
+}
+
+impl<V> std::ops::IndexMut<FiberId> for IdMap<V> {
+    fn index_mut(&mut self, id: FiberId) -> &mut V {
+        self.0.get_mut(&id).expect("no fiber with this id")
+    }
 }
 
 /// Lifecycle state of a fiber.
@@ -66,10 +130,9 @@ impl App {
     /// Panics when called outside a Tokio runtime.
     pub fn new() -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let (orchestrator_events, event_rx) = mpsc::unbounded_channel();
         let events = Events::default();
-        let orchestrator = Orchestrator::new(commands.downgrade(), orchestrator_events, events.clone());
-        tokio::spawn(orchestrator.run(command_rx, event_rx));
+        let orchestrator = Orchestrator::new(commands.downgrade(), events.clone());
+        tokio::spawn(orchestrator.run(command_rx));
         Self { commands, events }
     }
 
@@ -84,12 +147,12 @@ impl App {
     ///
     /// The new fiber's id. The fiber activates once its dependencies are available. For components
     /// whose configuration does not implement `Deserialize`, use [`plugin`](App::plugin).
-    pub async fn insert<C>(&self, config: Value) -> FiberId
+    pub fn insert<C>(&self, config: Value) -> FiberId
     where
         C: Component,
         C::Config: DeserializeOwned,
     {
-        self.insert_factory(Arc::new(Factory::of::<C>()), config, Env::default(), None).await
+        self.insert_factory(Arc::new(Factory::of::<C>()), config, Env::default(), None)
     }
 
     /// Instantiates a root fiber of component `C` with a typed `config`, passed in memory without
@@ -98,12 +161,12 @@ impl App {
     /// # Errors
     ///
     /// Returns an error when the app has stopped.
-    pub async fn plugin<C>(&self, config: C::Config) -> crate::Result<Fiber<C>>
+    pub fn plugin<C>(&self, config: C::Config) -> crate::Result<Fiber<C>>
     where
         C: Component,
         C::Config: Clone + Sync,
     {
-        self.scope().plugin::<C>(config).await
+        self.scope().plugin::<C>(config)
     }
 
     /// Instantiates a root [`Provide<K>`] fiber that publishes an existing `value` under key `K`
@@ -118,24 +181,21 @@ impl App {
     /// # Errors
     ///
     /// Returns an error when the app has stopped.
-    pub fn provide<K: Key + ?Sized>(
-        &self,
-        value: Arc<K::Value>,
-    ) -> impl Future<Output = crate::Result<Fiber<Provide<K>>>> + Send + use<K> {
+    pub fn provide<K: Key + ?Sized>(&self, value: Arc<K::Value>) -> crate::Result<Fiber<Provide<K>>> {
         self.scope().provide::<K>(value)
     }
 
-    pub(crate) async fn insert_factory(
+    pub(crate) fn insert_factory(
         &self,
         factory: Arc<Factory>,
         config: Value,
         env: Env,
         row: Option<Arc<str>>,
     ) -> FiberId {
-        let (reply, answer) = oneshot::channel();
+        let id = FiberId::next();
         let cause = Span::current();
-        self.send(Command::Insert { factory, config: Config::Json(config), env, row, parent: None, cause, reply });
-        answer.await.expect("the orchestrator replies to every command").expect("a root fiber is always inserted")
+        self.send(Command::Insert { id, factory, config: Config::Json(config), env, row, parent: None, cause });
+        id
     }
 
     /// Returns a scope where `K` resolves in a fresh realm, for inserting root fibers that
@@ -173,8 +233,8 @@ impl App {
     /// # Errors
     ///
     /// Returns an error when the app has stopped.
-    pub async fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> crate::Result<Fiber<When<K>>> {
-        self.scope().when::<K>(run).await
+    pub fn when<K: Key + ?Sized>(&self, run: impl WhenAction<K>) -> crate::Result<Fiber<When<K>>> {
+        self.scope().when::<K>(run)
     }
 
     /// Returns a live [`Optional<K>`] handle backed by a root [`when`](App::when) fiber in the
@@ -187,7 +247,7 @@ impl App {
     /// # Errors
     ///
     /// Returns an error when the app has stopped.
-    pub fn optional<K: Key + ?Sized>(&self) -> impl Future<Output = crate::Result<Optional<K>>> + Send + use<K> {
+    pub fn optional<K: Key + ?Sized>(&self) -> crate::Result<Optional<K>> {
         self.scope().optional::<K>()
     }
 
@@ -297,13 +357,13 @@ impl Default for App {
 
 pub(crate) enum Command {
     Insert {
+        id: FiberId,
         factory: Arc<Factory>,
         config: Config,
         env: Env,
         row: Option<Arc<str>>,
         parent: Option<Owner>,
         cause: Span,
-        reply: oneshot::Sender<Option<FiberId>>,
     },
     Update {
         id: FiberId,
@@ -339,6 +399,9 @@ pub(crate) enum Command {
     Settled {
         reply: oneshot::Sender<()>,
     },
+    /// A step the orchestrator spawned has finished. It shares the command queue, so it is
+    /// handled after every command the step sent before finishing, such as a child's insert.
+    Finished(Event),
 }
 
 /// One activation of a fiber: it owns the children it instantiates until it unloads, and it is
@@ -362,6 +425,8 @@ pub(crate) struct Control {
     undo: UndoHandle,
     /// Cancelled once this run should stop: its activation was diverted, or the fiber leaves.
     cancel: CancellationToken,
+    /// Cleared by the orchestrator once this run may no longer instantiate children.
+    owns_children: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -412,7 +477,7 @@ impl Spawner {
         }
     }
 
-    pub(crate) async fn insert<C: 'static>(
+    pub(crate) fn insert<C: 'static>(
         &self,
         factory: Arc<Factory>,
         config: Config,
@@ -421,14 +486,18 @@ impl Spawner {
         let commands = self.commands().ok_or(Refused::Stopped)?;
         let parent = match self {
             Spawner::App(_) => None,
-            Spawner::Fiber(control) => Some(control.owner),
+            Spawner::Fiber(control) => {
+                if !(control.owns_children.load(Ordering::Acquire) && control.undo.is_open()) {
+                    return Err(Refused::Ended.into());
+                }
+                Some(control.owner)
+            }
         };
-        let (reply, answer) = oneshot::channel();
+        let id = FiberId::next();
         let cause = Span::current();
         commands
-            .send(Command::Insert { factory, config, env, row: None, parent, cause, reply })
+            .send(Command::Insert { id, factory, config, env, row: None, parent, cause })
             .map_err(|_| Refused::Stopped)?;
-        let id = answer.await.map_err(|_| Refused::Stopped)?.ok_or(Refused::Ended)?;
         let fiber = Fiber { id, commands: commands.downgrade(), disposed: Arc::default(), component: PhantomData };
         if let Spawner::Fiber(control) = self {
             control.undo.push(Retire(fiber.clone()));
@@ -490,7 +559,7 @@ where
     /// }
     ///
     /// # async fn run(app: App) -> Result<()> {
-    /// let worker = app.plugin::<Worker>(Settings { limit: 1 }).await?;
+    /// let worker = app.plugin::<Worker>(Settings { limit: 1 })?;
     /// worker.update(serde_json::json!({ "limit": 2 }));
     /// # Ok(())
     /// # }
@@ -547,7 +616,7 @@ impl<C: 'static> Dispose for Retire<C> {
     }
 }
 
-enum Event {
+pub(crate) enum Event {
     /// An activation task ended. `outcome` is `None` when the activation was cancelled and
     /// returned without an instance.
     Loaded {
@@ -586,7 +655,7 @@ struct Committed {
 
 enum State {
     Inactive,
-    Loading { token: u64, cancel: CancellationToken, undo: UndoHandle },
+    Loading { token: u64, cancel: CancellationToken },
     Active { instance: Box<dyn Instance>, cancel: CancellationToken },
     Leaving { instance: Box<dyn Instance> },
     Deactivating,
@@ -622,6 +691,8 @@ struct Entry {
     /// The activation that owns children created through this fiber's `Cx`: set when an
     /// activation begins, cleared when it ends and its children are retired.
     owner: Option<u64>,
+    /// Shared with the current run's `Control`; cleared when the run may no longer have children.
+    owns_children: Arc<AtomicBool>,
     epoch: u64,
     retired: bool,
     committed: Option<Committed>,
@@ -630,7 +701,7 @@ struct Entry {
 
 struct Orchestrator {
     commands: WeakUnboundedSender<Command>,
-    fibers: SlotMap<FiberId, Entry>,
+    fibers: IdMap<Entry>,
     /// Active provisions, by key and realm, with the activation that published each. Only
     /// `Active` fibers appear here.
     table: HashMap<Slot, (Owner, Erased)>,
@@ -640,41 +711,36 @@ struct Orchestrator {
     /// Fibers to settle when a slot's provider changes: dependents and competing providers.
     watchers: HashMap<Slot, Vec<FiberId>>,
     /// Number of committed views that name each fiber.
-    relied: SecondaryMap<FiberId, u32>,
+    relied: IdMap<u32>,
     dirty: VecDeque<FiberId>,
     in_flight: usize,
     next_token: u64,
-    events: mpsc::UnboundedSender<Event>,
     bus: Events,
     waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Orchestrator {
-    fn new(commands: WeakUnboundedSender<Command>, events: mpsc::UnboundedSender<Event>, bus: Events) -> Self {
+    fn new(commands: WeakUnboundedSender<Command>, bus: Events) -> Self {
         Self {
             commands,
-            fibers: SlotMap::with_key(),
+            fibers: IdMap::default(),
             table: HashMap::new(),
             holders: HashMap::new(),
             watchers: HashMap::new(),
-            relied: SecondaryMap::new(),
+            relied: IdMap::default(),
             dirty: VecDeque::new(),
             in_flight: 0,
             next_token: 0,
-            events,
             bus,
             waiters: Vec::new(),
         }
     }
 
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>, mut events: mpsc::UnboundedReceiver<Event>) {
-        loop {
-            let cause = tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => self.command(command),
-                    None => return self.drop_consumers_first(),
-                },
-                Some(event) = events.recv() => self.event(event),
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        while let Some(command) = commands.recv().await {
+            let cause = match command {
+                Command::Finished(event) => self.event(event),
+                command => self.command(command),
             };
             while let Some(id) = self.dirty.pop_front() {
                 self.settle(id, cause.as_ref());
@@ -686,39 +752,41 @@ impl Orchestrator {
                 }
             }
         }
+        self.drop_consumers_first();
     }
 
     fn command(&mut self, command: Command) -> Option<Span> {
         match command {
-            Command::Insert { factory, config, env, row, parent, cause, reply } => {
-                // A child requested by an activation that has already ended is not inserted.
-                if parent.is_some_and(|parent| !self.owns_children(parent)) {
-                    let _ = reply.send(None);
-                    return None;
-                }
+            Command::Insert { id, factory, config, env, row, parent, cause } => {
+                // A child is inserted even if its parent's run ended while the request was on its
+                // way: `Spawner::insert` put a `Retire` on that run's list after sending this, so
+                // its `Remove` follows on the same queue.
                 let deps: Vec<Slot> = factory.deps.iter().map(|key| env.slot(*key)).collect();
                 let provides: Vec<Slot> = factory.provides.iter().map(|key| env.slot(*key)).collect();
                 let watched: Vec<Slot> = deps.iter().chain(&provides).cloned().collect();
-                let id = self.fibers.insert(Entry {
-                    factory,
-                    config,
-                    env,
-                    row,
-                    deps,
-                    provides,
-                    parent,
-                    owner: None,
-                    epoch: 0,
-                    retired: false,
-                    committed: None,
-                    state: State::Inactive,
-                });
+                self.fibers.insert(
+                    id,
+                    Entry {
+                        factory,
+                        config,
+                        env,
+                        row,
+                        deps,
+                        provides,
+                        parent,
+                        owner: None,
+                        owns_children: Arc::default(),
+                        epoch: 0,
+                        retired: false,
+                        committed: None,
+                        state: State::Inactive,
+                    },
+                );
                 for key in watched {
                     self.watchers.entry(key).or_default().push(id);
                 }
                 self.relied.insert(id, 0);
                 self.dirty.push_back(id);
-                let _ = reply.send(Some(id));
                 Some(cause)
             }
             Command::Update { id, config, cause } => {
@@ -748,7 +816,7 @@ impl Orchestrator {
                 None
             }
             Command::RemoveAll { cause } => {
-                for (id, fiber) in &mut self.fibers {
+                for (id, fiber) in self.fibers.iter_mut() {
                     fiber.retired = true;
                     self.dirty.push_back(id);
                 }
@@ -777,7 +845,7 @@ impl Orchestrator {
             }
             Command::ProvidedSlots { reply } => {
                 let mut slots: HashMap<Slot, Vec<FiberId>> = HashMap::new();
-                for (id, fiber) in &self.fibers {
+                for (id, fiber) in self.fibers.iter() {
                     if self.is_not_retired(id) {
                         for slot in &fiber.provides {
                             slots.entry(slot.clone()).or_default().push(id);
@@ -791,6 +859,7 @@ impl Orchestrator {
                 self.waiters.push(reply);
                 None
             }
+            Command::Finished(_) => unreachable!("handled by `run`"),
         }
     }
 
@@ -808,27 +877,13 @@ impl Orchestrator {
         false
     }
 
-    /// Whether `owner` may instantiate children: its activation is current and the fiber is
-    /// still starting or running. A leaving fiber has stopped performing effects, as in the
-    /// paper's `Unloading` state.
-    fn owns_children(&self, owner: Owner) -> bool {
-        self.fibers.get(owner.id).is_some_and(|fiber| {
-            fiber.owner == Some(owner.token)
-                && match &fiber.state {
-                    // A failed or cancelled activation closes its list before it reports back.
-                    State::Loading { undo, .. } => undo.is_open(),
-                    State::Active { .. } => true,
-                    _ => false,
-                }
-        })
-    }
-
     /// Ends the fiber's ownership of its children and retires them (rule O-Retire, applied by
     /// the parent's accumulator). The parent does not wait for them to leave.
     fn retire_children(&mut self, id: FiberId) {
+        self.fibers[id].owns_children.store(false, Ordering::Release);
         let Some(token) = self.fibers[id].owner.take() else { return };
         let owner = Owner { id, token };
-        for (child, fiber) in &mut self.fibers {
+        for (child, fiber) in self.fibers.iter_mut() {
             if fiber.parent == Some(owner) && !fiber.retired {
                 fiber.retired = true;
                 self.dirty.push_back(child);
@@ -985,7 +1040,9 @@ impl Orchestrator {
             self.holders.insert(slot, id);
         }
         let span = self.activate_span(id, cause);
+        let owns_children = Arc::new(AtomicBool::new(true));
         let fiber = &mut self.fibers[id];
+        fiber.owns_children = owns_children.clone();
         let undo = Undo::new();
         let control = Control {
             commands: self.commands.clone(),
@@ -993,14 +1050,15 @@ impl Orchestrator {
             env: fiber.env.clone(),
             undo: undo.handle(),
             cancel: cancel.clone(),
+            owns_children,
         };
         let task = (fiber.factory.activate)(deps, fiber.config.clone(), self.bus.clone(), control);
         fiber.committed = Some(Committed { view, epoch: fiber.epoch });
         fiber.owner = Some(token);
-        fiber.state = State::Loading { token, cancel: cancel.clone(), undo: undo.handle() };
+        fiber.state = State::Loading { token, cancel: cancel.clone() };
 
         self.in_flight += 1;
-        let events = self.events.clone();
+        let commands = self.commands.clone();
         let link = span.clone();
         tokio::spawn(
             async move {
@@ -1025,7 +1083,7 @@ impl Orchestrator {
                     cancel.cancel();
                     undo.run().await;
                 }
-                let _ = events.send(Event::Loaded { id, token, outcome, span: link });
+                finished(&commands, Event::Loaded { id, token, outcome, span: link });
             }
             .instrument(span),
         );
@@ -1041,8 +1099,11 @@ impl Orchestrator {
         match outcome {
             Some(Ok(instance)) if current => self.publish(Owner { id, token }, instance),
             Some(Ok(instance)) => {
-                // The target moved while the last step ran; revert what it built.
-                self.fibers[id].state = State::Leaving { instance };
+                // The target moved while the last step ran; revert what it built. A leaving
+                // fiber performs no more effects, so it may not instantiate children either.
+                let fiber = &mut self.fibers[id];
+                fiber.owns_children.store(false, Ordering::Release);
+                fiber.state = State::Leaving { instance };
                 self.try_unload(id, Some(cause));
             }
             Some(Err(error)) => {
@@ -1086,6 +1147,7 @@ impl Orchestrator {
             unreachable!("only an active fiber leaves");
         };
         cancel.cancel();
+        fiber.owns_children.store(false, Ordering::Release);
         fiber.state = State::Leaving { instance };
         let provides = fiber.provides.clone();
         for slot in provides {
@@ -1107,14 +1169,14 @@ impl Orchestrator {
             unreachable!("checked above");
         };
         self.in_flight += 1;
-        let events = self.events.clone();
+        let commands = self.commands.clone();
         let link = span.clone();
         tokio::spawn(
             async move {
                 if let Err(panic) = AssertUnwindSafe(instance.dispose()).catch_unwind().await {
                     tracing::error!(fiber = ?id, panic = panic_message(&*panic), "disposal panicked");
                 }
-                let _ = events.send(Event::Deactivated { id, span: link });
+                finished(&commands, Event::Deactivated { id, span: link });
             }
             .instrument(span),
         );
@@ -1201,6 +1263,13 @@ impl Orchestrator {
         if let Some(watchers) = self.watchers.get(slot) {
             self.dirty.extend(watchers.iter().copied());
         }
+    }
+}
+
+/// Reports a finished step, unless the app has been dropped and nothing waits for it.
+fn finished(commands: &WeakUnboundedSender<Command>, event: Event) {
+    if let Some(commands) = commands.upgrade() {
+        let _ = commands.send(Command::Finished(event));
     }
 }
 

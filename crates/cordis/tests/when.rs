@@ -78,8 +78,7 @@ impl Component for HookedService {
                 cx.on_dispose(Guard::new(move || record(&tag, format!("when:{name} down"))));
                 Ok(())
             }
-        })
-        .await?;
+        })?;
 
         Ok(HookedService)
     }
@@ -88,7 +87,7 @@ impl Component for HookedService {
 #[tokio::test]
 async fn when_runs_for_each_provider_lifetime_and_tears_down_before_provider() {
     let app = App::new();
-    let service = app.insert::<HookedService>(json!({ "tag": "hook" })).await;
+    let service = app.insert::<HookedService>(json!({ "tag": "hook" }));
     app.settled().await;
 
     // Parent is active even without `dyn Metrics`.
@@ -96,7 +95,7 @@ async fn when_runs_for_each_provider_lifetime_and_tears_down_before_provider() {
     assert_eq!(journal("hook"), ["service up"]);
 
     // `dyn Metrics` arrives: the `when` child activates.
-    let metrics = app.insert::<Recorder>(json!({ "tag": "hook", "name": "m1" })).await;
+    let metrics = app.insert::<Recorder>(json!({ "tag": "hook", "name": "m1" }));
     app.settled().await;
     assert_eq!(journal("hook"), ["service up", "metrics:m1 up", "when:m1 up"]);
 
@@ -130,7 +129,7 @@ async fn when_runs_for_each_provider_lifetime_and_tears_down_before_provider() {
 
     // `dyn Metrics` comes back, then the parent `service` is removed: `when:m3` is retired with
     // the parent while `metrics:m3` stays active.
-    let metrics3 = app.insert::<Recorder>(json!({ "tag": "hook", "name": "m3" })).await;
+    let metrics3 = app.insert::<Recorder>(json!({ "tag": "hook", "name": "m3" }));
     app.settled().await;
     let before = journal("hook").len();
 
@@ -165,7 +164,6 @@ async fn when_works_on_app_and_scope_with_isolation_and_interception() {
             cx.on_dispose(move || async move { record("app_when", format!("{name} down")) });
             Ok(())
         })
-        .await
         .unwrap();
 
     let iso_hook = app
@@ -178,14 +176,13 @@ async fn when_works_on_app_and_scope_with_isolation_and_interception() {
             cx.on_dispose(move || async move { record("scope_when", format!("{name} down")) });
             Ok(())
         })
-        .await
         .unwrap();
 
     app.settled().await;
     assert_eq!(shared_hook.status().await, Some(Status::Inactive));
     assert_eq!(iso_hook.status().await, Some(Status::Inactive));
 
-    let shared_metrics = app.insert::<Recorder>(json!({ "tag": "shared_provider", "name": "live" })).await;
+    let shared_metrics = app.insert::<Recorder>(json!({ "tag": "shared_provider", "name": "live" }));
     app.settled().await;
     assert_eq!(shared_hook.status().await, Some(Status::Active));
     assert_eq!(iso_hook.status().await, Some(Status::Inactive));
@@ -195,7 +192,6 @@ async fn when_works_on_app_and_scope_with_isolation_and_interception() {
     let iso_metrics = app
         .isolate_in::<dyn Metrics>(&realm)
         .plugin::<Recorder>(MetricsConfig { tag: "iso_provider".into(), name: "local".into() })
-        .await
         .unwrap();
     app.settled().await;
     assert_eq!(iso_hook.status().await, Some(Status::Active));
@@ -237,7 +233,7 @@ impl Probe for OptionalService {
 impl Component for OptionalService {
     async fn activate(cx: Cx<Self>, config: ServiceConfig) -> Result<Self> {
         record(&config.tag, "optional-service up");
-        let metrics = cx.optional::<dyn Metrics>().await?;
+        let metrics = cx.optional::<dyn Metrics>()?;
         Ok(Self { metrics })
     }
 }
@@ -273,7 +269,7 @@ impl Component for ObservedMetrics {
 #[tokio::test]
 async fn optional_tracks_provider_without_restarting_owner_and_clears_before_provider_teardown() {
     let app = App::new();
-    let service = app.insert::<OptionalService>(json!({ "tag": "opt" })).await;
+    let service = app.insert::<OptionalService>(json!({ "tag": "opt" }));
     app.settled().await;
 
     assert_eq!(app.status(service).await, Some(Status::Active));
@@ -290,7 +286,6 @@ async fn optional_tracks_provider_without_restarting_owner_and_clears_before_pro
             observer: handle.clone(),
             saw_cleared: saw_cleared.clone(),
         })
-        .await
         .unwrap();
     app.settled().await;
     assert_eq!(journal("opt"), ["optional-service up"]);
@@ -316,7 +311,7 @@ async fn optional_tracks_provider_without_restarting_owner_and_clears_before_pro
 
     // Provider returns, then parent unloads: even a kept clone of `Optional` clears to `None`
     // while the provider stays active.
-    let metrics3 = app.insert::<Recorder>(json!({ "tag": "opt_p3", "name": "v3" })).await;
+    let metrics3 = app.insert::<Recorder>(json!({ "tag": "opt_p3", "name": "v3" }));
     app.settled().await;
     assert_eq!(handle.get().unwrap().name(), "v3");
 
@@ -332,7 +327,7 @@ async fn optional_respects_realms_intercepts_once_per_activation_and_supports_di
     let realm = Realm::named("opt-isolated");
     let remaps = Arc::new(AtomicUsize::new(0));
 
-    let shared_opt = app.optional::<dyn Metrics>().await.unwrap();
+    let shared_opt = app.optional::<dyn Metrics>().unwrap();
     let counted = remaps.clone();
     let iso_opt = app
         .isolate_in::<dyn Metrics>(&realm)
@@ -341,11 +336,10 @@ async fn optional_respects_realms_intercepts_once_per_activation_and_supports_di
             Arc::new(PrefixedMetrics("iso:", m))
         })
         .optional::<dyn Metrics>()
-        .await
         .unwrap();
 
     // Shared provider is visible only to `shared_opt`.
-    let shared_metrics = app.insert::<Recorder>(json!({ "tag": "opt_shared", "name": "shared" })).await;
+    let shared_metrics = app.insert::<Recorder>(json!({ "tag": "opt_shared", "name": "shared" }));
     app.settled().await;
     assert_eq!(shared_opt.get().unwrap().name(), "shared");
     assert!(iso_opt.get().is_none());
@@ -354,7 +348,6 @@ async fn optional_respects_realms_intercepts_once_per_activation_and_supports_di
     let iso_metrics = app
         .isolate_in::<dyn Metrics>(&realm)
         .plugin::<Recorder>(MetricsConfig { tag: "opt_iso".into(), name: "local".into() })
-        .await
         .unwrap();
     app.settled().await;
     for _ in 0..3 {
@@ -391,7 +384,7 @@ impl Probe for HeldAcrossAwait {
 
 impl Component for HeldAcrossAwait {
     async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
-        let metrics = cx.optional::<dyn Metrics>().await?;
+        let metrics = cx.optional::<dyn Metrics>()?;
         tokio::task::yield_now().await;
         Ok(Self { metrics })
     }
@@ -400,8 +393,8 @@ impl Component for HeldAcrossAwait {
 #[tokio::test]
 async fn optional_can_be_held_across_await_in_activate_and_spawned_tasks() {
     let app = App::new();
-    app.insert::<HeldAcrossAwait>(json!(null)).await;
-    app.insert::<Recorder>(json!({ "tag": "held_await", "name": "live" })).await;
+    app.insert::<HeldAcrossAwait>(json!(null));
+    app.insert::<Recorder>(json!({ "tag": "held_await", "name": "live" }));
     app.settled().await;
 
     let handle = app.get::<dyn Probe>().await.unwrap().handle();
@@ -432,13 +425,13 @@ impl Component for CacheProbe {
 #[tokio::test]
 async fn dropping_the_last_optional_handle_retires_its_backing_fiber() {
     let app = App::new();
-    let provider = app.insert::<Recorder>(json!({ "tag": "drop_opt", "name": "live" })).await;
+    let provider = app.insert::<Recorder>(json!({ "tag": "drop_opt", "name": "live" }));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let _owner = app.plugin::<CacheProbe>(CacheProbeConfig { tx }).await.unwrap();
+    let _owner = app.plugin::<CacheProbe>(CacheProbeConfig { tx }).unwrap();
     let cx = rx.recv().await.unwrap();
 
     // Keeping a clone keeps the backing fiber alive; dropping the last clone retires it.
-    let first = cx.optional::<dyn Metrics>().await.unwrap();
+    let first = cx.optional::<dyn Metrics>().unwrap();
     let second = first.clone();
     let backing = first.id();
     app.settled().await;
@@ -457,7 +450,7 @@ async fn dropping_the_last_optional_handle_retires_its_backing_fiber() {
     // Repeated throwaway calls do not leak child fibers.
     let mut ids = Vec::with_capacity(100);
     for _ in 0..100 {
-        let handle = cx.optional::<dyn Metrics>().await.unwrap();
+        let handle = cx.optional::<dyn Metrics>().unwrap();
         ids.push(handle.id());
     }
     app.settled().await;
@@ -466,7 +459,7 @@ async fn dropping_the_last_optional_handle_retires_its_backing_fiber() {
     }
 
     // Root `app.optional` also retires its backing fiber automatically when dropped.
-    let root = app.optional::<dyn Metrics>().await.unwrap();
+    let root = app.optional::<dyn Metrics>().unwrap();
     let root_id = root.id();
     app.settled().await;
     assert_eq!(app.status(root_id).await, Some(Status::Active));
