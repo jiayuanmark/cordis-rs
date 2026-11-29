@@ -603,13 +603,15 @@ impl<C> Fiber<C> {
     ///
     /// - `Ok(Status::Active)` when it is running,
     /// - `Ok(Status::Inactive)` when it is waiting, for a provider of one of its dependencies or
-    ///   for a key it provides to free up, and nothing it waits for is starting or stopping.
+    ///   for a key it provides to free up, and cannot start without a new command.
     ///
     /// A fiber that is loading, reloading, or unloading is waited for, through as many steps as it
-    /// takes to settle. So is an inactive fiber whose missing provider is itself starting up,
-    /// however many levels up the chain that is: once the provider is up, the fiber starts too.
-    /// What `ready` never waits for is a provider that nobody has instantiated, so it cannot hang
-    /// on a missing dependency.
+    /// takes to settle. So is an inactive fiber that is about to start: every dependency it is
+    /// missing has a provider that is itself starting up (however many levels up the chain), and
+    /// every key it provides that another fiber holds is held by one that is itself starting or
+    /// stopping. It is not waited for when anything keeps it inactive for good, such as a
+    /// dependency nobody has instantiated or a competitor that stays active, so `ready` cannot
+    /// hang on those.
     ///
     /// ```
     /// # use cordis::{Component, Cx, Result, Status, component};
@@ -635,7 +637,8 @@ impl<C> Fiber<C> {
     /// ```
     ///
     /// Waiting inside `activate` for a child that depends on a key this fiber provides returns
-    /// `Inactive`, since this fiber publishes its keys only once `activate` returns.
+    /// `Inactive` rather than waiting for this fiber, which publishes its keys only once
+    /// `activate` returns. The same holds for any ancestor whose activation is still running.
     ///
     /// # Errors
     ///
@@ -973,7 +976,7 @@ impl Orchestrator {
     /// after each message, so a fiber that is about to start loading is already `Loading` here.
     fn answer_ready(&mut self) {
         for (id, reply) in std::mem::take(&mut self.ready) {
-            if self.fibers.contains_key(id) && self.changing(id, &mut Vec::new()) {
+            if self.fibers.contains_key(id) && self.changing(id, &mut self.loading_ancestors(id)) {
                 // Keep waiting, unless the caller gave up.
                 if !reply.is_closed() {
                     self.ready.push((id, reply));
@@ -984,31 +987,76 @@ impl Orchestrator {
         }
     }
 
-    /// Whether the fiber is still changing: a step of it is in flight, or it is inactive and
-    /// something it waits for is changing, so it may start without any new command. That is a
-    /// provider of a missing dependency, or the fiber holding a key it provides, that is itself
-    /// changing; an `Active` competitor is not. `seen` guards against dependency cycles.
-    fn changing(&self, id: FiberId, seen: &mut Vec<FiberId>) -> bool {
-        if seen.contains(&id) {
-            return false;
+    /// The ancestors of `id` whose activation that instantiated it is still running, marked as not
+    /// changing. Such an ancestor may be the caller of `ready`, awaiting it inside `activate`, so
+    /// waiting for the ancestor to finish loading could never end.
+    fn loading_ancestors(&self, id: FiberId) -> HashMap<FiberId, Option<bool>> {
+        let mut ancestors = HashMap::new();
+        let mut parent = self.fibers.get(id).and_then(|fiber| fiber.parent);
+        while let Some(owner) = parent {
+            let Some(fiber) = self.fibers.get(owner.id) else { break };
+            if matches!(fiber.state, State::Loading { token, .. } if token == owner.token) {
+                ancestors.insert(owner.id, Some(false));
+            }
+            parent = fiber.parent;
         }
-        seen.push(id);
+        ancestors
+    }
+
+    /// Whether the fiber is still changing, so it may start, stop, or restart without any new
+    /// command: a step of it is in flight, or it is inactive and everything that keeps it from
+    /// starting is itself changing. That is, each missing dependency has a provider that is
+    /// changing, and each key it provides that another fiber holds is held by a fiber that is
+    /// changing. One missing dependency nobody is bringing up, or one `Active` competitor, keeps it
+    /// inactive whatever else happens, so it is not changing.
+    ///
+    /// `memo` holds the answers found so far; `None` marks a fiber being looked at, so a dependency
+    /// cycle counts as not changing.
+    fn changing(&self, id: FiberId, memo: &mut HashMap<FiberId, Option<bool>>) -> bool {
+        match memo.get(&id) {
+            Some(known) => return known.unwrap_or(false),
+            None => memo.insert(id, None),
+        };
+        let changing = self.changing_uncached(id, memo);
+        memo.insert(id, Some(changing));
+        changing
+    }
+
+    fn changing_uncached(&self, id: FiberId, memo: &mut HashMap<FiberId, Option<bool>>) -> bool {
         let Some(fiber) = self.fibers.get(id) else { return false };
         match fiber.state {
             State::Loading { .. } | State::Leaving { .. } | State::Deactivating => true,
             State::Active { .. } | State::Failed { .. } => false,
             State::Inactive if fiber.retired => false,
             State::Inactive => {
-                let missing = fiber.deps.iter().filter(|slot| !self.table.contains_key(*slot));
-                let providers = missing.flat_map(|slot| {
-                    self.watchers.get(slot).into_iter().flatten().filter(|&&other| {
-                        other != id && self.fibers.get(other).is_some_and(|other| other.provides.contains(slot))
-                    })
-                });
-                let holders =
-                    fiber.provides.iter().filter_map(|slot| self.holders.get(slot)).filter(|&&holder| holder != id);
-                let waits_on: Vec<FiberId> = providers.chain(holders).copied().collect();
-                waits_on.into_iter().any(|other| self.changing(other, seen))
+                let mut blocked = false;
+                for slot in fiber.deps.iter().filter(|slot| !self.table.contains_key(*slot)) {
+                    blocked = true;
+                    let providers: Vec<FiberId> = self
+                        .watchers
+                        .get(slot)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&other| {
+                            other != id && self.fibers.get(other).is_some_and(|other| other.provides.contains(slot))
+                        })
+                        .collect();
+                    if !providers.into_iter().any(|provider| self.changing(provider, memo)) {
+                        return false;
+                    }
+                }
+                for slot in &fiber.provides {
+                    if let Some(&holder) = self.holders.get(slot)
+                        && holder != id
+                    {
+                        blocked = true;
+                        if !self.changing(holder, memo) {
+                            return false;
+                        }
+                    }
+                }
+                blocked
             }
         }
     }

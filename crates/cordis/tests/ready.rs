@@ -198,3 +198,138 @@ async fn a_provider_withdrawn_while_starting_leaves_its_consumer_ready_as_inacti
     gate.notify_one();
     assert_eq!(agent.ready().await.unwrap(), Status::Inactive);
 }
+
+/// Fails a test that would otherwise hang.
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future).await.expect("`ready` hung")
+}
+
+/// Provides `dyn Tools`, and inside `activate` waits for a child that needs `dyn Tools`: the key
+/// is published only once `activate` returns.
+#[component(provides(dyn Tools))]
+struct Server;
+
+impl Tools for Server {}
+
+impl Component for Server {
+    async fn activate(cx: Cx<Self>, _: ()) -> Result<Self> {
+        let agent = cx.plugin::<Agent>(())?;
+        assert_eq!(agent.ready().await?, Status::Inactive);
+        Ok(Server)
+    }
+}
+
+#[tokio::test]
+async fn a_child_waiting_on_its_loading_parent_is_ready_as_inactive() {
+    let app = App::new();
+    let server = app.plugin::<Server>(()).unwrap();
+    assert_eq!(within(server.ready()).await.unwrap(), Status::Active);
+}
+
+pub trait Metrics: Send + Sync {}
+key!(dyn Metrics = "metrics");
+
+#[component(deps(tools: dyn Tools, metrics: dyn Metrics))]
+struct Worker;
+
+impl Component for Worker {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(Worker)
+    }
+}
+
+#[tokio::test]
+async fn a_dependency_nobody_provides_is_not_outwaited_by_a_loading_one() {
+    let app = App::new();
+    let gate = Arc::new(Notify::new());
+    let tools = app.plugin::<SlowTools>(gate.clone()).unwrap();
+    // `dyn Metrics` has no provider, so `Worker` cannot start whatever `SlowTools` does.
+    let worker = app.plugin::<Worker>(()).unwrap();
+    assert_eq!(within(worker.ready()).await.unwrap(), Status::Inactive);
+    assert_eq!(tools.status().await, Some(Status::Loading));
+    gate.notify_one();
+}
+
+pub trait Output: Send + Sync {}
+key!(dyn Output = "output");
+
+#[component(provides(dyn Output))]
+struct FirstOutput;
+
+impl Output for FirstOutput {}
+
+impl Component for FirstOutput {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(FirstOutput)
+    }
+}
+
+/// Competes with `FirstOutput` for `dyn Output`, and needs `dyn Tools`.
+#[component(deps(tools: dyn Tools), provides(dyn Output))]
+struct SecondOutput;
+
+impl Output for SecondOutput {}
+
+impl Component for SecondOutput {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(SecondOutput)
+    }
+}
+
+#[tokio::test]
+async fn an_active_competitor_is_not_outwaited_by_a_loading_dependency() {
+    let app = App::new();
+    let first = app.plugin::<FirstOutput>(()).unwrap();
+    assert_eq!(first.ready().await.unwrap(), Status::Active);
+    let gate = Arc::new(Notify::new());
+    let tools = app.plugin::<SlowTools>(gate.clone()).unwrap();
+    // `FirstOutput` holds `dyn Output` and stays, so `SecondOutput` cannot start either way.
+    let second = app.plugin::<SecondOutput>(()).unwrap();
+    assert_eq!(within(second.ready()).await.unwrap(), Status::Inactive);
+    assert_eq!(tools.status().await, Some(Status::Loading));
+    gate.notify_one();
+}
+
+pub trait Index: Send + Sync {}
+key!(dyn Index = "index");
+
+#[component(deps(tools: dyn Tools), provides(dyn Index))]
+struct ToolIndex;
+
+impl Index for ToolIndex {}
+
+impl Component for ToolIndex {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(ToolIndex)
+    }
+}
+
+#[component(deps(planner: dyn Planner, index: dyn Index))]
+struct Diamond;
+
+impl Component for Diamond {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(Diamond)
+    }
+}
+
+#[tokio::test]
+async fn ready_waits_on_a_loading_provider_shared_by_two_dependencies() {
+    let app = App::new();
+    let gate = Arc::new(Notify::new());
+    app.plugin::<SlowTools>(gate.clone()).unwrap();
+    // `Diamond` needs `ToolPlanner` and `ToolIndex`, which both need the loading `SlowTools`.
+    app.plugin::<ToolPlanner>(()).unwrap();
+    app.plugin::<ToolIndex>(()).unwrap();
+    let diamond = app.plugin::<Diamond>(()).unwrap();
+
+    let waiting = tokio::spawn({
+        let diamond = diamond.clone();
+        async move { diamond.ready().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished(), "returned while both its providers were waiting on a loading one");
+
+    gate.notify_one();
+    assert_eq!(within(waiting).await.unwrap(), Status::Active);
+}
