@@ -1010,61 +1010,52 @@ impl Orchestrator {
     /// holds is held by a fiber that is changing. One missing dependency nobody is bringing up, or
     /// one `Active` competitor, keeps a fiber inactive whatever else happens, so it is not changing.
     ///
-    /// Built bottom-up: start from the fibers in flight, then keep adding inactive fibers whose
-    /// blockers are all changing until none is added. Fibers that only wait on each other in a
-    /// cycle are never added, whichever fiber `ready` was called on.
+    /// Built bottom-up, like a topological sort: each inactive fiber counts its open blockers, and
+    /// each fiber that turns out to be changing clears the blockers waiting on it, adding any
+    /// fiber left with none. Each fiber, dependency, and provided key is handled once, so this is
+    /// linear in their number. Fibers that only wait on each other in a cycle are never added,
+    /// whichever fiber `ready` was called on.
     fn changing(&self, settled: &HashSet<FiberId>) -> HashSet<FiberId> {
-        let mut changing: HashSet<FiberId> = self
-            .fibers
-            .iter()
-            .filter(|(id, fiber)| {
-                matches!(fiber.state, State::Loading { .. } | State::Leaving { .. } | State::Deactivating)
-                    && !settled.contains(id)
-            })
-            .map(|(id, _)| id)
-            .collect();
-        loop {
-            let added: Vec<FiberId> = self
-                .fibers
-                .iter()
-                .filter(|&(id, fiber)| {
-                    matches!(fiber.state, State::Inactive)
-                        && !fiber.retired
-                        && !changing.contains(&id)
-                        && self.only_blocked_by(id, fiber, &changing)
-                })
-                .map(|(id, _)| id)
-                .collect();
-            if added.is_empty() {
-                return changing;
-            }
-            changing.extend(added);
-        }
-    }
-
-    /// Whether the inactive `fiber` is blocked by something, and only by fibers in `changing`.
-    fn only_blocked_by(&self, id: FiberId, fiber: &Entry, changing: &HashSet<FiberId>) -> bool {
-        let mut blocked = false;
-        for slot in fiber.deps.iter().filter(|slot| !self.table.contains_key(*slot)) {
-            blocked = true;
-            let mut providers = self.watchers.get(slot).into_iter().flatten().filter(|&&other| {
-                other != id && self.fibers.get(other).is_some_and(|other| other.provides.contains(slot))
-            });
-            if !providers.any(|provider| changing.contains(provider)) {
-                return false;
+        // Open blockers per inactive fiber, and who waits for a provider of a key or for a fiber.
+        let mut open: HashMap<FiberId, usize> = HashMap::new();
+        let mut on_key: HashMap<&Slot, Vec<FiberId>> = HashMap::new();
+        let mut on_fiber: HashMap<FiberId, Vec<FiberId>> = HashMap::new();
+        let mut queue = Vec::new();
+        for (id, fiber) in self.fibers.iter() {
+            match fiber.state {
+                State::Loading { .. } | State::Leaving { .. } | State::Deactivating if !settled.contains(&id) => {
+                    queue.push(id);
+                }
+                State::Inactive if !fiber.retired => {
+                    for slot in fiber.deps.iter().filter(|slot| !self.table.contains_key(*slot)) {
+                        *open.entry(id).or_default() += 1;
+                        on_key.entry(slot).or_default().push(id);
+                    }
+                    for slot in &fiber.provides {
+                        if let Some(&holder) = self.holders.get(slot)
+                            && holder != id
+                        {
+                            *open.entry(id).or_default() += 1;
+                            on_fiber.entry(holder).or_default().push(id);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        for slot in &fiber.provides {
-            if let Some(holder) = self.holders.get(slot)
-                && *holder != id
-            {
-                blocked = true;
-                if !changing.contains(holder) {
-                    return false;
+        let mut changing: HashSet<FiberId> = queue.iter().copied().collect();
+        while let Some(id) = queue.pop() {
+            // One changing provider is enough for a key, so its waiters are cleared only once.
+            let keys = self.fibers[id].provides.iter().filter_map(|slot| on_key.remove(slot));
+            for waiter in keys.chain(on_fiber.remove(&id)).flatten() {
+                let blockers = open.get_mut(&waiter).expect("a waiter counts its blockers");
+                *blockers -= 1;
+                if *blockers == 0 && changing.insert(waiter) {
+                    queue.push(waiter);
                 }
             }
         }
-        blocked
+        changing
     }
 
     /// Whether `owner` may still instantiate children: it is the fiber's current activation, and
