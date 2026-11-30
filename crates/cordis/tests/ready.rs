@@ -333,3 +333,92 @@ async fn ready_waits_on_a_loading_provider_shared_by_two_dependencies() {
     gate.notify_one();
     assert_eq!(within(waiting).await.unwrap(), Status::Active);
 }
+
+pub trait First: Send + Sync {}
+key!(dyn First = "first");
+pub trait Second: Send + Sync {}
+key!(dyn Second = "second");
+pub trait Third: Send + Sync {}
+key!(dyn Third = "third");
+
+/// Needs `dyn Tools`, provides `dyn First`.
+#[component(deps(tools: dyn Tools), provides(dyn First))]
+struct NeedsTools;
+
+impl First for NeedsTools {}
+
+impl Component for NeedsTools {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(NeedsTools)
+    }
+}
+
+/// Needs `dyn First`, provides `dyn Second`.
+#[component(deps(first: dyn First), provides(dyn Second))]
+struct NeedsFirst;
+
+impl Second for NeedsFirst {}
+
+impl Component for NeedsFirst {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(NeedsFirst)
+    }
+}
+
+/// Needs `dyn Second`, provides `dyn Third`.
+#[component(deps(second: dyn Second), provides(dyn Third))]
+struct NeedsSecond;
+
+impl Third for NeedsSecond {}
+
+impl Component for NeedsSecond {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(NeedsSecond)
+    }
+}
+
+/// Needs `dyn Third`, and offers a second way to provide `dyn Tools`, which closes a cycle.
+#[component(deps(third: dyn Third), provides(dyn Tools))]
+struct CycleTools;
+
+impl Tools for CycleTools {}
+
+impl Component for CycleTools {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(CycleTools)
+    }
+}
+
+#[component(deps(second: dyn Second, third: dyn Third))]
+struct AfterCycle;
+
+impl Component for AfterCycle {
+    async fn activate(_: Cx<Self>, _: ()) -> Result<Self> {
+        Ok(AfterCycle)
+    }
+}
+
+#[tokio::test]
+async fn a_dependency_cycle_does_not_hide_a_loading_provider() {
+    let app = App::new();
+    // `CycleTools` is registered before `SlowTools`, so it is the first provider of `dyn Tools`
+    // looked at. It sits on the cycle Tools -> First -> Second -> Third -> Tools, which on its own
+    // never starts; `SlowTools` is the way out of it.
+    app.plugin::<CycleTools>(()).unwrap();
+    let gate = Arc::new(Notify::new());
+    app.plugin::<SlowTools>(gate.clone()).unwrap();
+    app.plugin::<NeedsTools>(()).unwrap();
+    app.plugin::<NeedsFirst>(()).unwrap();
+    app.plugin::<NeedsSecond>(()).unwrap();
+    let target = app.plugin::<AfterCycle>(()).unwrap();
+
+    let waiting = tokio::spawn({
+        let target = target.clone();
+        async move { target.ready().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished(), "returned while every dependency was waiting on a loading provider");
+
+    gate.notify_one();
+    assert_eq!(within(waiting).await.unwrap(), Status::Active);
+}
